@@ -27,6 +27,14 @@ async function networkFirst(request){
   try{
     const response = await fetch(request, { signal: ac.signal });
     if (response.ok) await cache.put(request, response.clone());
+    else if ([502, 503, 504].includes(response.status) &&
+        ASSETS.some(asset => new URL(asset, self.location.href).href === request.url)) {
+      // A gateway can return an HTTP error even though the connection itself works.
+      // Only use the exact cached app-shell URL; don't conceal missing/auth failures
+      // or substitute an unrelated resource (including a different query version).
+      const cached = await cache.match(request);
+      if (cached) return cached;
+    }
     return response;
   }catch(err){
     const cached = await cache.match(request, { ignoreSearch: true })
