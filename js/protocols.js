@@ -10,6 +10,8 @@ export const UUID = {
   JBD_CTRL:'0000ff02-0000-1000-8000-00805f9b34fb',
 };
 
+// JBD alternates the summary and cell requests once per tick.
+export const JBD_POLL_MS = 1000;
 export const JK_FRAME_SIZES = [300, 320, 352, 368, 384];
 
 export function sumCrc(frame,len){ let c=0; for(let i=0;i<len;i++) c=(c+(frame[i]&0xFF))&0xFF; return c; }

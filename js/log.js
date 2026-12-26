@@ -2,7 +2,7 @@
    page (chart + table), exports CSV / JSON, opens saved log files and optionally captures raw BLE frames. */
 import { isNum, storageGet, storageSet, errMsg, hhmmss } from './util.js';
 import { t } from './i18n.js';
-import { makeRecord, recordPoint, devicesOf, toCsv, toJson, parseLogFile, downsample, localTime } from './logformat.js';
+import { makeLiveRecord, recordPoint, devicesOf, toCsv, toJson, parseLogFile, downsample, localTime } from './logformat.js';
 import { logStoreSupported, addRecords, getRecords, pruneRecords, clearRecords } from './logstore.js';
 import { createChart, METRICS } from './chart.js';
 
@@ -59,11 +59,10 @@ export function createLog({ getBatteries, getSelectedId }){
 
   /* ---------- recording ---------- */
   function record(bat, now = Date.now()){
-    // why: JBD присылает ячейки отдельным кадром — не пишем запись, пока их ещё нет
-    if (!enabled || !supported || !bat.state.lastCellsTs) return;
+    if (!enabled || !supported) return;
     if (bat.lastLogTs && now - bat.lastLogTs < intervalS * 1000 - 250) return;
     bat.lastLogTs = now;
-    queue.push(makeRecord(bat.state, bat.id, bat.device.name || bat.id, now));
+    queue.push(makeLiveRecord(bat, now));
   }
   async function flush(){
     if (!queue.length) return;

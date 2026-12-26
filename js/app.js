@@ -39,7 +39,7 @@ function createBattery(device){
     id: device.id, device, driver:null, connected:false, busy:false, userDisconnect:false,
     reconnectTimer:null, attempts:0,
     status: { key:'status.connecting', params:{ name:devName(device) }, tone:'warn' },
-    state: createState(), points: [], session: createSession(),
+    state: createState(), points: [], session: createSession(), logCellsTs:0,
   };
 }
 const findBattery = id => batteries.find(b => b.id === id);
@@ -77,7 +77,7 @@ function onBatteryData(bat, p){
     pushPoint(bat.points, { t:now, w:powerW(s), i:s.current, v:s.totalV, soc:s.soc });
     sessionAddSummary(bat.session, { v:s.totalV, i:s.current, soc:s.soc, temps:[s.temp1, s.temp2, s.tmos] }, now);
   }
-  if (res.cells) sessionAddCells(bat.session, s.cells);
+  if (res.cells){ bat.logCellsTs = now; sessionAddCells(bat.session, s.cells); }
   if (res.summary) log.record(bat, now);
   scheduleRender();
 }
@@ -143,6 +143,7 @@ function scheduleReconnect(bat){
 async function connectBattery(bat, opts = {}){
   if (bat.busy) return false;
   bat.busy = true;
+  bat.logCellsTs = 0;
   cancelReconnect(bat);
   const device = bat.device, name = devName(device);
   try{

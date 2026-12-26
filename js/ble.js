@@ -1,5 +1,5 @@
 /* BLE drivers: wrap a GATT server, stream parsed updates to onData. */
-import { UUID, jkBuildCmd, makeJkFramer, parseJkFrame, jbdBuildRead, jbdBuildWrite, makeJbdFramer, parseJbdFrame, JBD_SETTINGS_REGS, decodeJbdSettings } from './protocols.js';
+import { UUID, jkBuildCmd, makeJkFramer, parseJkFrame, jbdBuildRead, jbdBuildWrite, makeJbdFramer, parseJbdFrame, JBD_SETTINGS_REGS, decodeJbdSettings, JBD_POLL_MS } from './protocols.js';
 import { sleep, withTimeout } from './util.js';
 
 async function writeChr(chr, frame){
@@ -94,7 +94,7 @@ export async function makeJbd(server, onData, onRaw){
     poll = setInterval(()=>{
       if (!server.connected || paused) return;
       write(jbdBuildRead(tick++ % 2 ? 0x04 : 0x03)).catch(()=>{});
-    }, 1000);
+    }, JBD_POLL_MS);
   }
   async function stop(){
     if (poll){ clearInterval(poll); poll = null; }
