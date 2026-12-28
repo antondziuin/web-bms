@@ -4,7 +4,7 @@ import { t, applyStaticI18n, detectLang, getLangPref, setLangPref, refreshAutoLa
 import { UUID } from './protocols.js';
 import { createDriver, waitForAdvertisement } from './ble.js';
 import { MAX_CELLS, CHG, createState, applyUpdate, powerW, activeCells, maxTemp, getCellScaleMv, estimateFullCapacityAh, estimateEta, aggregateStates } from './model.js';
-import { createSession, sessionAddSummary, sessionAddCells } from './session.js';
+import { createSession, sessionAddSummary, sessionAddCells, sessionBreak } from './session.js';
 import { createChart, METRICS } from './chart.js';
 import { initOffline } from './offline.js';
 import { initCounter } from './counter.js';
@@ -37,7 +37,7 @@ const EMPTY_STATE = createState();
 function createBattery(device){
   return {
     id: device.id, device, driver:null, connected:false, busy:false, userDisconnect:false,
-    reconnectTimer:null, attempts:0,
+    reconnectTimer:null, attempts:0, linkEpoch:0,
     status: { key:'status.connecting', params:{ name:devName(device) }, tone:'warn' },
     state: createState(), points: [], session: createSession(),
   };
@@ -116,6 +116,7 @@ function onGattDisconnected(ev){
   const wasConnected = bat.connected;
   const d = bat.driver;
   bat.driver = null; bat.connected = false;
+  bat.linkEpoch++; sessionBreak(bat.session);
   if (d) d.stop().catch(()=>{});
   scheduleRender();
   if (!wasConnected || bat.userDisconnect) return;
@@ -144,7 +145,7 @@ async function connectBattery(bat, opts = {}){
   if (bat.busy) return false;
   bat.busy = true;
   cancelReconnect(bat);
-  const device = bat.device, name = devName(device);
+  const device = bat.device, name = devName(device), epoch = ++bat.linkEpoch;
   try{
     bat.userDisconnect = false;
     device.removeEventListener('gattserverdisconnected', onGattDisconnected);
@@ -152,9 +153,12 @@ async function connectBattery(bat, opts = {}){
     setBatStatus(bat, 'status.connecting', 'warn', { name });
     if (opts.advertise) await waitForAdvertisement(device, 8000);
     const server = await withTimeout(device.gatt.connect(), CONNECT_TIMEOUT_MS, t('err.timeout'));
-    const driver = await createDriver(server, p => onBatteryData(bat, p), (kind, frame) => log.raw(bat, kind, frame));
+    const driver = await createDriver(server, p => {
+      if (server.connected && bat.linkEpoch === epoch) onBatteryData(bat, p);
+    }, (kind, frame) => log.raw(bat, kind, frame));
     bat.driver = driver;
     await driver.start();
+    if (!server.connected || bat.linkEpoch !== epoch) throw new Error(t('status.noLink'));
     bat.connected = true;
     bat.attempts = 0;
     rememberDevice(device.id);
@@ -163,6 +167,7 @@ async function connectBattery(bat, opts = {}){
   }catch(err){
     console.error(err);
     const d = bat.driver; bat.driver = null; bat.connected = false;
+    bat.linkEpoch++; sessionBreak(bat.session);
     if (d){ try{ await d.stop(); }catch{} }
     try{ device.gatt.disconnect(); }catch{}
     if (!opts.quiet) setBatStatus(bat, 'status.error', 'error', { msg:connectErrMsg(err) });
@@ -213,6 +218,7 @@ async function disconnectBattery(bat){
   cancelReconnect(bat);
   const d = bat.driver;
   bat.driver = null; bat.connected = false;
+  bat.linkEpoch++; sessionBreak(bat.session);
   if (d){ try{ await d.stop(); }catch{} }
   try{ if (bat.device.gatt?.connected) bat.device.gatt.disconnect(); }catch{}
   forgetDevice(bat.id);
@@ -532,7 +538,7 @@ function renderHud(s){
 
 /* ================= Session ================= */
 const ses = {
-  empty: $('#sessionEmpty'), body: $('#sessionBody'), since: $('#sesSince'), note: $('#sesNote'),
+  empty: $('#sessionEmpty'), body: $('#sessionBody'), since: $('#sesSince'), note: $('#sesNote'), gapNote: $('#sesGapNote'),
   ahIn: $('#sesAhIn'), whIn: $('#sesWhIn'), ahOut: $('#sesAhOut'), whOut: $('#sesWhOut'), ahNet: $('#sesAhNet'), whNet: $('#sesWhNet'),
   duration: $('#sesDuration'), peakChg: $('#sesPeakChg'), peakDis: $('#sesPeakDis'), packV: $('#sesPackV'),
   soc: $('#sesSoc'), cellV: $('#sesCellV'), delta: $('#sesDelta'), tMax: $('#sesTMax'),
@@ -545,6 +551,7 @@ function combinedSession(){
   c.start = Math.min(allSession.start, ...list.map(s => s.start));
   for (const k of ['ahIn','ahOut','whIn','whOut']) c[k] = list.reduce((a, s) => a + s[k], 0);
   c.samples = list.reduce((a, s) => a + s.samples, 0);
+  c.hasGap = list.some(s => s.hasGap);
   const finiteMax = (k) => { const v = list.map(s => s[k]).filter(isNum); return v.length ? Math.max(...v) : NaN; };
   c.tMax = finiteMax('tMax'); c.deltaMaxMv = finiteMax('deltaMaxMv');
   c.cellMin = NaN; c.cellMax = NaN;
@@ -561,6 +568,7 @@ function renderSession(v){
   ses.empty.hidden = has; ses.body.hidden = !has;
   if (!has) return;
   ses.note.hidden = !v.all;
+  ses.gapNote.hidden = !s.hasGap;
   ses.since.textContent = t('ses.since', { time: hhmmss(s.start) });
   ses.ahIn.textContent = formatAh(s.ahIn); ses.whIn.textContent = formatWh(s.whIn);
   ses.ahOut.textContent = formatAh(s.ahOut); ses.whOut.textContent = formatWh(s.whOut);
