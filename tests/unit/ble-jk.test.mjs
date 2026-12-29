@@ -39,49 +39,82 @@ test('createDriver probes services in parallel and reuses the JK service without
   assert.equal(svcLookups.filter(u => u === UUID.JK_SVC).length, 1, 'JK service fetched only once');
 });
 
-test('JK handshake sends 0x96 first, paces 0x97 by >=20 ms, and delivers telemetry + device info', async () => {
+test('JK handshake sends 0x97 first, waits for 0x03 + >=20 ms settle, then sends 0x96', async () => {
   const writes = [];
   const updates = [];
+  let infoReceivedAt = 0;
   const { server } = makeFakeJkServer((frame, emit) => {
     writes.push({ cmd: frame[4], ts: Date.now() });
+    if (frame[4] === 0x97){
+      setTimeout(() => { infoReceivedAt = Date.now(); emit(jkDeviceInfo({ model: 'JK_B1A8S20P', uptime: 9999 })); }, 10);
+    }
     if (frame[4] === 0x96){
       setTimeout(() => { emit(jkSettings({ full: true })); emit(jk02({ soc: 81 })); }, 5);
-    }
-    if (frame[4] === 0x97){
-      setTimeout(() => emit(jkDeviceInfo({ model: 'JK_B2A8S20P', uptime: 9999 })), 5);
     }
   });
   const drv = await makeJk(server, p => updates.push(p));
   await drv.start();
+  const deadline = Date.now() + 500;
+  while (!updates.some(u => u.soc === 81) && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
   await drv.stop();
-  assert.deepEqual(writes.map(w => w.cmd), [0x96, 0x97]);
-  assert.ok(writes[1].ts - writes[0].ts >= 18, `expected >=20 ms pace, got ${writes[1].ts - writes[0].ts} ms`);
-  assert.ok(updates.some(u => u.soc === 81), 'live telemetry received');
+  assert.deepEqual(writes.map(w => w.cmd), [0x97, 0x96]);
+  assert.ok(writes[1].ts >= infoReceivedAt + 18, `expected 0x96 >=20 ms after 0x03, got ${writes[1].ts - infoReceivedAt} ms`);
   assert.ok(updates.some(u => u.uptime === 9999), 'device info received');
+  assert.ok(updates.some(u => u.soc === 81), 'live telemetry received');
 });
 
-test('JK startup watchdog retries dropped 0x96 quickly even when 0x03 arrived', async () => {
+test('JK HW 11A strict-order BMS recovers 0x02 stream if initial 0x97 drops and 0x96 returns 0x01+0x03(0xA5)', async () => {
+  // Simulates JK_B1A8S20P HW 11A SW 11.52: 0x96 without prior 0x97 only returns 0x01 + 0x03 (no 0x02).
+  let req97 = 0;
+  let unlocked = false;
+  const updates = [];
+  const { server } = makeFakeJkServer((frame, emit) => {
+    if (frame[4] === 0x97){
+      req97++;
+      if (req97 >= 2){
+        unlocked = true;
+        setTimeout(() => emit(jkDeviceInfo({ model: 'JK_B1A8S20P', uptime: 32556300 })), 10);
+      }
+    }
+    if (frame[4] === 0x96){
+      if (unlocked){
+        setTimeout(() => { emit(jkSettings({ full: true })); emit(jk02({ soc: 77 })); }, 10);
+      } else {
+        setTimeout(() => { emit(jkSettings({ full: true })); emit(jkDeviceInfo({ model: 'JK_B1A8S20P', uptime: 32556300 })); }, 10);
+      }
+    }
+  });
+  const drv = await makeJk(server, p => updates.push(p));
+  await drv.start();
+  const deadline = Date.now() + 4000;
+  while (!updates.some(u => u.soc === 77) && Date.now() < deadline) await new Promise(r => setTimeout(r, 30));
+  await drv.stop();
+  assert.ok(req97 >= 2, 'watchdog re-sent 0x97 after initial drop even though 0x03 arrived from 0x96');
+  assert.ok(updates.some(u => u.soc === 77), 'recovered 0x02 telemetry stream');
+});
+
+test('JK startup watchdog retries dropped 0x96 even when 0x03 arrived', async () => {
   let req96 = 0;
   const updates = [];
   const { server } = makeFakeJkServer((frame, emit) => {
+    if (frame[4] === 0x97){
+      setTimeout(() => emit(jkDeviceInfo({ uptime: 500 })), 5);
+    }
     if (frame[4] === 0x96){
       req96++;
       if (req96 >= 2) setTimeout(() => emit(jk02({ soc: 64 })), 5); // first 0x96 dropped
-    }
-    if (frame[4] === 0x97){
-      setTimeout(() => emit(jkDeviceInfo({ uptime: 500 })), 5);
     }
   });
   const drv = await makeJk(server, p => updates.push(p));
   const t0 = Date.now();
   await drv.start();
-  const deadline = Date.now() + 2500;
+  const deadline = Date.now() + 4000;
   while (!updates.some(u => u.soc === 64) && Date.now() < deadline) await new Promise(r => setTimeout(r, 30));
   const elapsed = Date.now() - t0;
   await drv.stop();
   assert.ok(req96 >= 2, 'watchdog retried 0x96');
   assert.ok(updates.some(u => u.soc === 64), 'recovered live telemetry');
-  assert.ok(elapsed < 2200, `expected fast recovery <2.2 s, took ${elapsed} ms`);
+  assert.ok(elapsed < 3500, `expected recovery <3.5 s, took ${elapsed} ms`);
 });
 
 test('JK readLogbook retries 0xA1 once if the first request drops', async () => {

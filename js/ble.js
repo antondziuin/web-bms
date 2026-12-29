@@ -19,12 +19,13 @@ async function writeChr(chr, frame){
 /* JK BLE timings modeled after the native enjPower/JK app:
    - 50 ms after CCCD enable (BleService.enableBle)
    - 20 ms minimum gap between writes so writeWithoutResponse packets do not collide in the BLE-UART chip
-   - serialized 0x96 → 0x97 handshake with fast startup/stall recovery */
+   - serialized 0x97 -> 0x03 -> 0x96 handshake (required by HW 11A / SW 11.52, which emits a 0x01+0x03 burst
+     on 0x96 and drops colliding 0x97 writes, never starting 0x02 streaming) */
 const JK_NOTIFY_SETTLE_MS = 50;
 const JK_WRITE_GAP_MS = 20;
-const JK_HANDSHAKE_WAIT_MS = 350;
-const JK_STARTUP_RETRY_MS = 1000;
-const JK_STALL_MS = 2500;
+const JK_HANDSHAKE_WAIT_MS = 500;
+const JK_STARTUP_RETRY_MS = 2000;
+const JK_STALL_MS = 3000;
 const JK_WATCHDOG_TICK_MS = 500;
 
 export function makeWriter(chr, minGapMs = 0){
@@ -48,15 +49,19 @@ export async function makeJk(server, onData, onRaw, preSvc){
   const svc = preSvc || await server.getPrimaryService(UUID.JK_SVC);
   const chr = await svc.getCharacteristic(UUID.JK_CHR);
   const write = makeWriter(chr, JK_WRITE_GAP_MS);
-  let startedAt = 0;
   let lastLiveRx = 0;
   let lastKickTs = 0;
   let gotInfo = false;
+  let gotInfoFrom97 = false;
+  let startupRetries = 0;
+  let stallRetries = 0;
   let infoRetries = 0;
+  let kicking = false;
+  let stopped = false;
   let layoutHint = undefined;
   let watchdog = null;
   let logbookWaiter = null;
-  const frameWaiters = new Map(); // frameType -> Set<resolve>
+  const frameWaiters = new Map(); // frameType -> Set<finish(ok)>
 
   function waitFrame(types, ms){
     return new Promise(resolve => {
@@ -65,22 +70,25 @@ export async function makeJk(server, onData, onRaw, preSvc){
         if (done) return;
         done = true;
         clearTimeout(timer);
-        for (const t of types) frameWaiters.get(t)?.delete(onMatch);
+        for (const t of types) frameWaiters.get(t)?.delete(finish);
         resolve(ok);
       };
-      const onMatch = () => finish(true);
       const timer = setTimeout(() => finish(false), ms);
       for (const t of types){
         let set = frameWaiters.get(t);
         if (!set){ set = new Set(); frameWaiters.set(t, set); }
-        set.add(onMatch);
+        set.add(finish);
       }
     });
   }
   function notifyWaiters(type){
     const set = frameWaiters.get(type);
     if (!set) return;
-    for (const fn of [...set]) fn();
+    for (const fn of [...set]) fn(true);
+  }
+  function cancelWaiters(){
+    for (const set of frameWaiters.values()) for (const fn of [...set]) fn(false);
+    frameWaiters.clear();
   }
 
   const framer = makeJkFramer(frame=>{
@@ -96,6 +104,8 @@ export async function makeJk(server, onData, onRaw, preSvc){
     if (p){
       if (type === 0x02){
         lastLiveRx = Date.now();
+        startupRetries = 0;
+        stallRetries = 0;
         if (p.jkLayout !== undefined) layoutHint = p.jkLayout;
       } else if (type === 0x03){
         gotInfo = true;
@@ -109,35 +119,55 @@ export async function makeJk(server, onData, onRaw, preSvc){
     const view = ev.target.value;
     framer(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
   }
+  async function handshake(){
+    // Send 0x97 (device info -> single 0x03 frame) FIRST, wait for 0x03 + settle gap so the BLE-UART
+    // chip is idle, then send 0x96 (0x01 settings + continuous 0x02 cell stream). Matches native enjPower.
+    const gotDevInfo = waitFrame([0x03], JK_HANDSHAKE_WAIT_MS);
+    await write(jkBuildCmd(0x97)).catch(()=>{});
+    const infoOk = await gotDevInfo;
+    if (infoOk) gotInfoFrom97 = true;
+    if (!server.connected || stopped) return;
+    if (infoOk) await sleep(JK_WRITE_GAP_MS);
+    if (!server.connected || stopped) return;
+    await write(jkBuildCmd(0x96)).catch(()=>{});
+    lastKickTs = Date.now();
+  }
   async function start(){
+    stopped = false;
     chr.addEventListener('characteristicvaluechanged', onNotify);
     await chr.startNotifications();
     await sleep(JK_NOTIFY_SETTLE_MS);
-    startedAt = Date.now();
-    lastKickTs = startedAt;
-    // Start the live stream (0x96 -> 0x01 settings + continuous 0x02 telemetry) first, then request
-    // device info (0x97 -> 0x03) once the BMS responds so the two commands never collide in BLE-UART.
-    const gotFirst = waitFrame([0x01, 0x02], JK_HANDSHAKE_WAIT_MS);
-    await write(jkBuildCmd(0x96));
-    await gotFirst;
-    if (!server.connected) return;
-    const gotDevInfo = waitFrame([0x03], JK_HANDSHAKE_WAIT_MS);
-    await write(jkBuildCmd(0x97)).catch(()=>{});
-    await gotDevInfo;
+    if (!server.connected || stopped) return;
+    kicking = true;
+    try{ await handshake(); }
+    finally{ kicking = false; }
+    if (!server.connected || stopped) return;
     watchdog = setInterval(()=>{
-      if (!server.connected) return;
+      if (!server.connected || stopped || kicking) return;
       const now = Date.now();
       if (!lastLiveRx){
-        if (now - startedAt >= JK_STARTUP_RETRY_MS && now - lastKickTs >= JK_STARTUP_RETRY_MS){
+        if (now - lastKickTs >= JK_STARTUP_RETRY_MS){
+          startupRetries++;
           lastKickTs = now;
-          write(jkBuildCmd(0x96)).catch(()=>{});
+          if (!gotInfoFrom97 || startupRetries >= 2){
+            kicking = true;
+            handshake().finally(()=>{ kicking = false; });
+          } else {
+            write(jkBuildCmd(0x96)).catch(()=>{});
+          }
         }
         return;
       }
       if (now - lastLiveRx > JK_STALL_MS && now - lastKickTs >= JK_STALL_MS){
+        stallRetries++;
         lastKickTs = now;
-        write(jkBuildCmd(0x96)).catch(()=>{});
-      } else if (!gotInfo && infoRetries < 2 && now - lastKickTs >= 1000){
+        if (stallRetries >= 2){
+          kicking = true;
+          handshake().finally(()=>{ kicking = false; });
+        } else {
+          write(jkBuildCmd(0x96)).catch(()=>{});
+        }
+      } else if (!gotInfo && infoRetries < 2 && now - lastKickTs >= 1500){
         infoRetries++;
         lastKickTs = now;
         write(jkBuildCmd(0x97)).catch(()=>{});
@@ -145,9 +175,9 @@ export async function makeJk(server, onData, onRaw, preSvc){
     }, JK_WATCHDOG_TICK_MS);
   }
   async function stop(){
+    stopped = true;
     if (watchdog){ clearInterval(watchdog); watchdog = null; }
-    for (const set of frameWaiters.values()) for (const fn of [...set]) fn();
-    frameWaiters.clear();
+    cancelWaiters();
     logbookWaiter = null;
     chr.removeEventListener('characteristicvaluechanged', onNotify);
     if (server.connected){ try{ await chr.stopNotifications(); }catch{} }
