@@ -1,6 +1,7 @@
 /* Log records and file formats (CSV / JSON), plus chart downsampling. Pure functions, unit-tested in Node.
    A record: { t (ms), dev (device id), name, v, i, soc, rem, full, t1, t2, tm, bal (0/1), err, cells: [mV] }.
    Missing numbers are null. */
+import { JBD_POLL_MS } from './protocols.js';
 const isNum = Number.isFinite;
 const num = (x) => isNum(x) ? x : null;
 const round = (x, d) => isNum(x) ? Math.round(x * 10 ** d) / 10 ** d : null;
@@ -18,6 +19,19 @@ export function makeRecord(state, dev, name, t){
     err: state.errors && state.errors.toUpperCase() !== 'OK' ? state.errors : '',
     cells: (state.cells || []).filter(v => isNum(v) && v > 0).map(v => Math.round(v * 1000)),
   };
+}
+
+/* A JBD cell packet is normally received every two poll ticks. Allow one extra
+   cell period for jitter or a missed response, then log pack data without cells.
+   logCellsTs is reset on every connection attempt, independently of the live UI. */
+export function makeLiveRecord(bat, now){
+  const { state } = bat;
+  const age = now - bat.logCellsTs;
+  const fresh = bat.logCellsTs > 0 && age >= 0 &&
+    (bat.driver?.kind === 'JBD' ? age < 4 * JBD_POLL_MS &&
+      state.cells.length > 0 && state.cells.every(v => isNum(v) && v > 0) : age === 0);
+  // JBD supplies one entry per cell; omitting an incomplete packet avoids shifting indices.
+  return makeRecord(fresh ? state : { ...state, cells: [] }, bat.id, bat.device.name || bat.id, now);
 }
 
 /* Derived values used by the chart and table. */

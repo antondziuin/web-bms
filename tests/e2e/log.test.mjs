@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright';
+import { parseLogFile, recordPoint } from '../../js/logformat.js';
 import { startServer, ROOT } from '../serve.mjs';
 
 const MOCK = fs.readFileSync(path.join(ROOT, 'tests/fixtures/frames.mjs'), 'utf8').replace(/^export /gm, '')
@@ -103,7 +104,8 @@ test('browser log: recording, table, export, opening a file, persistence, cleari
   const csvLines = csv.text.trim().split(/\r\n/);
   assert.equal(csvLines.length, n + 1);
   assert.match(csvLines[0], /^time,timestamp_ms,device_id,device,voltage_V,current_A,power_W,soc_pct/);
-  assert.match(csvLines[1], /,dev-0,Bat-A,53\.2,-12\.34,-656\.5,80,80,100,25,26,,1,,3\.25,3\.322,72,3\.32,/);
+  assert.deepEqual(parseLogFile(csv.text)[0].cells, [], 'initial summary predates the first cell response');
+  assert.match(csvLines[2], /,dev-0,Bat-A,53\.2,-12\.34,-656\.5,80,80,100,25,26,,1,,3\.25,3\.322,72,3\.32,/);
 
   const json = await downloadText(page, '#logJson');
   const tmp = path.join(ROOT, 'test-results'); fs.mkdirSync(tmp, { recursive: true });
@@ -137,4 +139,30 @@ test('browser log: recording, table, export, opening a file, persistence, cleari
   assert.equal(await text(page, '#logEmptyText'), 'Записей пока нет. Журнал пополняется, пока BMS подключена.');
   assert.deepEqual(errors, []);
   await ctx.close();
+});
+
+
+test('JBD browser log keeps pack data when cell responses stop and resumes after recovery', async () => {
+  const { ctx, page, errors } = await openApp('?devices=jbd:Bat-A', { clock: true });
+  try{
+    await connect(page, true);
+    await page.clock.runFor(20_000);
+    await page.click('#tab-log-btn');
+    await page.waitForFunction(() => document.getElementById('logSummary').textContent.includes('Записей:'));
+    const before = parseLogFile((await downloadText(page, '#logJson')).text);
+    assert.equal(recordPoint(before.at(-1)).d, 72);
+    await page.evaluate(() => { window.__mock.dropCells = true; });
+    await page.clock.runFor(40_000);
+    const stale = parseLogFile((await downloadText(page, '#logJson')).text);
+    assert.ok(stale.length > before.length);
+    assert.equal(stale.at(-1).v, 53.2);
+    assert.deepEqual(stale.at(-1).cells, []);
+    assert.equal(await page.$eval('#logRows tr', tr => tr.cells[5].textContent), '—');
+    await page.evaluate(() => { window.__mock.dropCells = false; });
+    await page.clock.runFor(20_000);
+    const recovered = parseLogFile((await downloadText(page, '#logCsv')).text);
+    assert.equal(recordPoint(recovered.at(-1)).d, 72);
+    assert.ok(recovered.some(r => r.t > before.at(-1).t && !r.cells.length));
+    assert.deepEqual(errors, []);
+  }finally{ await ctx.close(); }
 });

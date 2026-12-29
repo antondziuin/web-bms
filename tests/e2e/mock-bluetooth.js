@@ -28,7 +28,7 @@
     const i = Math.round(hw.i + Math.abs(hw.i) * 0.45 * Math.sin(t / 55 + phase) + Math.abs(hw.i) * 0.15 * Math.sin(t / 9 + phase * 3));
     return { ...hw, i };
   }
-  const mock = window.__mock = { writes: 0, devices: [], registerWrites: [] };
+  const mock = window.__mock = { writes: 0, devices: [], registerWrites: [], dropCells: false };
 
   class Chr extends EventTarget {
     constructor(onWrite){ super(); this.properties = { write: true, writeWithoutResponse: true, notify: true }; this.onWrite = onWrite; this.value = null; }
@@ -64,7 +64,7 @@
           return;
         }
         if (f[2] === 0x03) notify.emit(jbdHwInfo(liveHw(preset.hw, phase)));
-        if (f[2] === 0x04) notify.emit(jbdCells(preset.cells));
+        if (f[2] === 0x04 && !mock.dropCells) notify.emit(jbdCells(preset.cells));
         // why: строгая прошивка отдаёт счётчики только в заводском режиме — проверяем этот путь
         if (f[2] === 0xAA) notify.emit(factory ? jbdCounters(preset.counters || []) : jbdCounters([], 0x80));
         // EEPROM settings answer only in factory mode; otherwise the BMS rejects the read
