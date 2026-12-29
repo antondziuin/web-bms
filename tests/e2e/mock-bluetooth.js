@@ -1,7 +1,8 @@
 /* Fake navigator.bluetooth for the e2e suite. Runs in the page before the app; relies on the frame
    builders from tests/fixtures/frames.mjs, which the runner inlines in front of this file.
    URL params: devices=jbd:Name,jk:Name (ids dev-0, dev-1, …), granted=1 (getDevices returns them), nobt=1,
-   wave=1 (JBD current follows a smooth time-based curve — used for README screenshots). */
+   wave=1 (JBD current follows a smooth time-based curve — used for README screenshots),
+   manualSummary=1 (JBD summaries only when explicitly emitted by a test). */
 (() => {
   const params = new URLSearchParams(location.search);
   if (params.has('nobt')) return;
@@ -63,7 +64,7 @@
           notify.emit(jbdWriteAck(f[2]));
           return;
         }
-        if (f[2] === 0x03) notify.emit(jbdHwInfo(liveHw(preset.hw, phase)));
+        if (f[2] === 0x03 && !params.has('manualSummary')) notify.emit(jbdHwInfo(liveHw(preset.hw, phase)));
         if (f[2] === 0x04 && !mock.dropCells) notify.emit(jbdCells(preset.cells));
         // why: строгая прошивка отдаёт счётчики только в заводском режиме — проверяем этот путь
         if (f[2] === 0xAA) notify.emit(factory ? jbdCounters(preset.counters || []) : jbdCounters([], 0x80));
@@ -89,6 +90,10 @@
       },
     };
     dev.gatt = server;
+    if (kind === 'jbd'){
+      dev.__summary = () => notify.emit(jbdHwInfo(liveHw(preset.hw, phase)));
+      dev.__cells = () => notify.emit(jbdCells(preset.cells));
+    }
     dev.__drop = () => server.disconnect(); // simulates losing the radio link
     return dev;
   }

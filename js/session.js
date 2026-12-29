@@ -14,14 +14,22 @@ export function createSession(now = Date.now()){
     cellMin: NaN, cellMinIdx: -1, cellMax: NaN, cellMaxIdx: -1,
     tMax: NaN, deltaMaxMv: NaN,
     socStart: NaN, socNow: NaN,
-    samples: 0,
+    samples: 0, hasGap: false,
   };
+}
+
+/* Known telemetry loss: preserve accumulated totals and extrema, but never interpolate
+   across the disconnected interval. The next valid summary establishes a new endpoint. */
+export function sessionBreak(s){
+  if (isNum(s.lastI) || isNum(s.lastW)) s.hasGap = true;
+  s.lastTs = 0; s.lastI = NaN; s.lastW = NaN;
 }
 
 /* Feeds one sample: v (V), i (A, + = charge), w (W, defaults to v × i — the aggregate of packs with
    different voltages passes its own sum), soc (%), temps (°C list). */
 export function sessionAddSummary(s, {v, i, w = v * i, soc, temps = []}, now = Date.now()){
   const dt = now - s.lastTs;
+  if (dt > SESSION_MAX_GAP_MS && (isNum(s.lastI) || isNum(s.lastW))) s.hasGap = true;
   const h = dt > 0 && dt <= SESSION_MAX_GAP_MS ? dt / 3600000 : 0;
   if (h && isNum(i) && isNum(s.lastI)){
     const ai = (s.lastI + i) / 2;

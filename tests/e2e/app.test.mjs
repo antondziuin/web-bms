@@ -214,6 +214,52 @@ test('aggregate of packs with different voltages (16S JBD + 4S JK)', async () =>
   await done();
 });
 
+test('session energy skips a known short disconnect and resumes on fresh summaries', async () => {
+  const { page, done } = await openApp('?devices=jbd:Bat-A,jbd:Bat-B&manualSummary=1');
+  const t0 = Date.now();
+  const emit = async (ms, device = 0) => {
+    await page.clock.setFixedTime(new Date(t0 + ms));
+    await page.evaluate(d => window.__mock.devices[d].__summary(), device);
+  };
+  await connectViaPicker(page);
+  await waitText(page, '#statusBar', 'Bat-A · JBD');
+  await page.click('#tab-session-btn');
+  await emit(0);
+  await emit(3600);
+  await waitText(page, '#sesAhOut', '0.012 Ah');
+  const beforeWh = await text(page, '#sesWhOut');
+  const beforePeak = await text(page, '#sesPeakDis');
+  await page.evaluate(() => window.__mock.devices[0].__drop());
+  await waitText(page, '#statusBar', /повтор через 1 с/);
+  await waitText(page, '#statusBar', 'Bat-A · JBD');
+  await page.clock.setFixedTime(new Date(t0 + 24000));
+  await page.evaluate(() => window.__mock.devices[0].__cells());
+  await emit(27600); // 24 s since the last summary, less than the 30 s gap limit
+  await page.waitForTimeout(150);
+  assert.equal(await text(page, '#sesAhOut'), '0.012 Ah');
+  assert.equal(await text(page, '#sesWhOut'), beforeWh);
+  assert.equal(await text(page, '#sesPeakDis'), beforePeak);
+  await emit(31200);
+  await waitText(page, '#sesAhOut', '0.025 Ah');
+  assert.ok(await visible(page, '#sesGapNote'));
+  await connectViaPicker(page);
+  await waitText(page, '#statusBar', 'Bat-B · JBD');
+  await emit(31200, 1);
+  await emit(34800, 1);
+  await waitText(page, '#sesAhIn', '0.005 Ah');
+  assert.equal(await visible(page, '#sesGapNote'), false, 'other pack has continuous telemetry');
+  await page.click('#batBar .bat-chip >> nth=0');
+  await waitText(page, '#sesAhOut', '0.025 Ah');
+  await waitText(page, '#sesAhIn', '0.005 Ah');
+  assert.ok(await visible(page, '#sesGapNote'), 'all totals indicate partial coverage');
+  await page.click('#sesReset');
+  await waitText(page, '#sesAhOut', '0.000 Ah');
+  assert.equal(await visible(page, '#sesGapNote'), false);
+  await emit(38400, 0);
+  await waitText(page, '#sesAhOut', '0.000 Ah');
+  await done();
+});
+
 test('session counters: single battery and all batteries', async () => {
   const { page, done } = await openApp('?devices=jbd:Bat-A,jbd:Bat-B');
   await page.click('#btn-close-picker');
