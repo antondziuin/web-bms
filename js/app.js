@@ -3,7 +3,7 @@ import { isNum, clamp, map, fmt, num, errMsg, isAppleMobile, storageGet, storage
 import { t, applyStaticI18n, detectLang, getLangPref, setLangPref, refreshAutoLang, LANG_NAMES } from './i18n.js';
 import { UUID } from './protocols.js';
 import { createDriver, waitForAdvertisement } from './ble.js';
-import { MAX_CELLS, CHG, createState, applyUpdate, powerW, activeCells, maxTemp, getCellScaleMv, estimateFullCapacityAh, estimateEta, aggregateStates } from './model.js';
+import { MAX_CELLS, CHG, createState, applyUpdate, powerW, activeCells, maxTemp, cellDeltaMv, getCellScaleMv, estimateFullCapacityAh, estimateEta, aggregateStates } from './model.js';
 import { createSession, sessionAddSummary, sessionAddCells, sessionBreak } from './session.js';
 import { createChart, METRICS } from './chart.js';
 import { initOffline } from './offline.js';
@@ -18,7 +18,8 @@ const CONNECT_TIMEOUT_MS = 20000;
 const STALE_AFTER_MS = 10000;
 const MAX_POINTS = 1000;
 const ALL = 'all';
-const STORAGE_KEYS = { devices:'bt:devices', legacyLastDevice:'bt:lastDeviceId', wakeLock:'ui:wakeLock', tab:'ui:tab', metric:'ui:chartMetric' };
+const STORAGE_KEYS = { devices:'bt:devices', legacyLastDevice:'bt:lastDeviceId', wakeLock:'ui:wakeLock', tab:'ui:tab', metric:'ui:chartMetric', theme:'ui:theme' };
+const BASE_TITLE = document.title;
 const SOC_ARC_LEN = 2 * Math.PI * 54;
 
 const $ = sel => document.querySelector(sel);
@@ -74,7 +75,7 @@ function onBatteryData(bat, p){
   const res = applyUpdate(bat.state, p, now);
   const s = bat.state;
   if (res.summary){
-    pushPoint(bat.points, { t:now, w:powerW(s), i:s.current, v:s.totalV, soc:s.soc });
+    pushPoint(bat.points, { t:now, w:powerW(s), i:s.current, v:s.totalV, soc:s.soc, d:cellDeltaMv(s), tc:maxTemp(s) });
     sessionAddSummary(bat.session, { v:s.totalV, i:s.current, soc:s.soc, temps:[s.temp1, s.temp2, s.tmos] }, now);
   }
   if (res.cells){ bat.logCellsTs = now; sessionAddCells(bat.session, s.cells); }
@@ -89,7 +90,8 @@ function sampleAggregate(){
   if (!live.length) return;
   const agg = aggregateStates(live.map(b => b.state));
   const w = powerW(agg);
-  pushPoint(allPoints, { t:now, w, i:agg.current, v:agg.totalV, soc:agg.soc });
+  const deltas = live.map(b => cellDeltaMv(b.state)).filter(isNum);
+  pushPoint(allPoints, { t:now, w, i:agg.current, v:agg.totalV, soc:agg.soc, d:deltas.length ? Math.max(...deltas) : NaN, tc:maxTemp(agg) });
   sessionAddSummary(allSession, { v:agg.totalV, i:agg.current, w, soc:agg.soc, temps:[agg.temp1, agg.temp2, agg.tmos] }, now);
 }
 
@@ -236,7 +238,7 @@ const batBar = $('#batBar');
 const metricsCard = $('#metricsCard');
 const rawInfo = $('#rawInfo');
 const hud = {
-  power: $('#powerVal'), volt: $('#voltVal'), amp: $('#ampVal'),
+  power: $('#powerVal'), volt: $('#voltVal'), amp: $('#ampVal'), ampTile: $('#ampTile'),
   soc: $('#socVal'), socGauge: $('#socGauge'), socArc: $('#socArc'),
   flow: $('#flowState'), flowIcon: $('#flowIcon'), flowText: $('#flowText'),
   capRem: $('#capRemVal'), capRemUnit: $('#capRemUnit'), capFull: $('#capFullSub'),
@@ -244,10 +246,13 @@ const hud = {
   delta: $('#deltaVal'), deltaSub: $('#deltaSub'), deltaTile: $('#deltaTile'),
   temps: $('#tempsVal'), tempsSub: $('#tempsSub'), tempTile: $('#tempTile'),
   cycles: $('#cyclesVal'), cyclesSub: $('#cyclesSub'),
-  bal: $('#balancingPill'), balText: $('#balancingText'),
+  bal: $('#balancingPill'), balText: $('#balancingText'), balCurr: $('#balancingCurr'),
+  mosChg: $('#mosChgPill'), mosChgText: $('#mosChgText'),
+  mosDsg: $('#mosDsgPill'), mosDsgText: $('#mosDsgText'),
   errors: $('#errorsPill'), errorsText: $('#errorsText'),
 };
-const det = { name: $('#detName'), kind: $('#detKind'), model: $('#detModel'), cap: $('#detCap'), fresh: $('#detFresh'), disconnect: $('#btn-disconnect') };
+const det = { name: $('#detName'), kind: $('#detKind'), model: $('#detModel'), cap: $('#detCap'), uptime: $('#detUptime'), fresh: $('#detFresh'), disconnect: $('#btn-disconnect') };
+const chartStats = { wrap: $('#chartStats'), min: $('#chartMin'), avg: $('#chartAvg'), max: $('#chartMax') };
 const wakeLockChk = $('#wakeLock');
 
 /* ================= Tabs ================= */
@@ -272,7 +277,16 @@ function setTab(name){
 for (const n of TABS) tabBtns[n].addEventListener('click', ()=>setTab(n));
 
 /* ================= Chart ================= */
-const chart = createChart($('#chart'), $('#chartWrap'), $('#chartNow'), viewPoints);
+const chart = createChart($('#chart'), $('#chartWrap'), $('#chartNow'), viewPoints, {
+  onStats(st){
+    chartStats.wrap.hidden = !st;
+    if (!st) return;
+    const f = v => `${v.toFixed(st.metric.now)} ${st.metric.unit}`;
+    chartStats.min.textContent = f(st.min);
+    chartStats.avg.textContent = f(st.avg);
+    chartStats.max.textContent = f(st.max);
+  },
+});
 const chartMetricBtns = [...document.querySelectorAll('#chartMetric button')];
 function setChartMetric(m){
   chart.setMetric(m);
@@ -302,6 +316,13 @@ function formatDuration(ms){
   const h = Math.floor(s/3600), m = Math.floor((s%3600)/60);
   return h ? `${h} ${t('unit.h')} ${String(m).padStart(2,'0')} ${t('unit.m')}` : `${m} ${t('unit.m')}`;
 }
+function formatUptime(sec){
+  if (!isNum(sec) || sec < 0) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d} ${t('unit.d')} ${h} ${t('unit.h')}`;
+  if (h > 0) return `${h} ${t('unit.h')} ${m} ${t('unit.m')}`;
+  return `${m} ${t('unit.m')}`;
+}
 function formatAh(ah){ return `${ah.toFixed(Math.abs(ah) < 1 ? 3 : 2)} Ah`; }
 function whParts(wh){ const a = Math.abs(wh); return a >= 1000 ? [(wh/1000).toFixed(2), 'kWh'] : [wh.toFixed(a < 10 ? 1 : 0), 'Wh']; }
 function formatWh(wh){ return whParts(wh).join(' '); }
@@ -330,15 +351,20 @@ const simpleSlots = [];
     const val = document.createElement('div'); val.className='cell-val num'; val.textContent='—';
     const bar = document.createElement('div'); bar.className='cell-bar';
     const fill = document.createElement('div'); fill.className='cell-fill'; bar.appendChild(fill);
-    card.append(top, val, bar);
+    const meta = document.createElement('div'); meta.className='cell-meta';
+    const dev = document.createElement('span'); dev.className='cell-dev num';
+    const res = document.createElement('span'); res.className='cell-res num';
+    meta.append(dev, res);
+    card.append(top, val, bar, meta);
     cellsSimple.appendChild(card);
-    simpleSlots.push({cardEl:card, valEl:val, fillEl:fill, flagEl:flag});
+    simpleSlots.push({cardEl:card, valEl:val, fillEl:fill, flagEl:flag, metaEl:meta, devEl:dev, resEl:res});
   }
 })();
 
 /* Cells updater (0 V = нет ячейки, скрываем) */
 function renderCells(s){
   const volts = s.cells;
+  const res = s.cellRes || [];
   const [minMv, maxMv] = getCellScaleMv(s);
   const finite = activeCells(s);
   const n = finite.length;
@@ -370,6 +396,17 @@ function renderCells(s){
     slot.cardEl.classList.toggle('is-max', i === maxIdx);
     slot.flagEl.className = 'cell-flag' + (isLow ? ' flag-min' : isHigh ? ' flag-max' : '');
     slot.flagEl.textContent = isLow ? 'LOW' : isHigh ? 'HIGH' : '';
+    const r = res[i];
+    const hasR = isNum(r) && r > 0;
+    if (n > 1){
+      const dMv = Math.round((v - avg) * 1000);
+      slot.devEl.textContent = `${dMv > 0 ? '+' : dMv < 0 ? '−' : ''}${Math.abs(dMv)} mV`;
+      slot.devEl.className = 'cell-dev num' + (dMv <= -15 ? ' neg' : dMv >= 15 ? ' pos' : '');
+    } else {
+      slot.devEl.textContent = '';
+    }
+    slot.resEl.textContent = hasR ? `${Math.round(r)} mΩ` : '';
+    slot.metaEl.hidden = !(n > 1 || hasR);
   }
 }
 
@@ -394,6 +431,7 @@ function renderOverview(){
     overviewEl.appendChild(el); // keeps list order = battery order
     const s = bat.state;
     el.dataset.tone = bat.status.tone || 'idle';
+    el.dataset.level = !isNum(s.soc) ? 'none' : s.soc < 20 ? 'low' : s.soc < 40 ? 'mid' : 'high';
     el.querySelector('.bat-card-name').textContent = devName(bat.device);
     // why: статус показываем вместо протокола — в сетке значений длинный «немає зв’язку» не помещается
     el.querySelector('.bat-card-kind').textContent = bat.connected ? (bat.driver?.kind || '') : bat.busy ? t('ov.connecting') : t('ov.offline');
@@ -486,6 +524,8 @@ function renderHud(s){
   // flow + ETA
   const eta = estimateEta(s);
   const flow = eta.mode ?? (isNum(i) ? (i > CHG.IDLE_A ? 'charge' : i < -CHG.IDLE_A ? 'discharge' : 'idle') : 'none');
+  metricsCard.dataset.flow = flow;
+  hud.ampTile.dataset.flow = flow;
   hud.flow.dataset.flow = flow;
   hud.flowIcon.setAttribute('href', flow==='charge' ? '#i-bolt' : flow==='discharge' ? '#i-down' : '#i-pause');
   hud.flowText.textContent = t('flow.' + flow);
@@ -493,6 +533,16 @@ function renderHud(s){
   hud.eta.textContent = eta.mode==='idle' ? t('eta.idle')
     : eta.mode==='charge' && !isNum(eta.hours) ? t('eta.charging')
     : formatEtaHours(eta.hours);
+
+  // live browser tab title
+  if (batteries.length && (isNum(soc) || isNum(w))){
+    const bits = [];
+    if (isNum(soc)) bits.push(`${soc.toFixed(0)}%`);
+    if (isNum(w)) bits.push(`${w > 0 ? '+' : w < 0 ? '−' : ''}${Math.abs(w).toFixed(Math.abs(w)>=100?0:1)} W`);
+    document.title = `${bits.join(' · ')} — Battery monitor`;
+  } else {
+    document.title = BASE_TITLE;
+  }
 
   // cells delta (in the "All" view: the worst battery)
   const act = activeCells(s);
@@ -531,6 +581,23 @@ function renderHud(s){
   const bal = !!s.balancing;
   hud.balText.textContent = t(bal ? 'chip.balOn' : 'chip.balOff');
   hud.bal.className = 'chip' + (bal ? ' on':'');
+  const showBalCurr = bal && isNum(s.balCurrent) && Math.abs(s.balCurrent) >= 0.01;
+  hud.balCurr.hidden = !showBalCurr;
+  if (showBalCurr) hud.balCurr.textContent = `${Math.abs(s.balCurrent).toFixed(2)} A`;
+
+  const hasChg = typeof s.chgMos === 'boolean';
+  hud.mosChg.hidden = !hasChg;
+  if (hasChg){
+    hud.mosChg.className = 'chip ' + (s.chgMos ? 'ok' : 'warn');
+    hud.mosChgText.textContent = t(s.chgMos ? 'chip.chgOn' : 'chip.chgOff');
+  }
+  const hasDsg = typeof s.dsgMos === 'boolean';
+  hud.mosDsg.hidden = !hasDsg;
+  if (hasDsg){
+    hud.mosDsg.className = 'chip ' + (s.dsgMos ? 'ok' : 'warn');
+    hud.mosDsgText.textContent = t(s.dsgMos ? 'chip.dsgOn' : 'chip.dsgOff');
+  }
+
   const err = (s.errors||'').trim();
   const bad = !!err && err.toUpperCase()!=='OK';
   hud.errorsText.textContent = bad ? err : t('chip.noErrors');
@@ -604,6 +671,7 @@ function renderDetails(v){
     det.kind.textContent = b.driver ? b.driver.kind : '—';
     det.model.textContent = s.model || '—';
     det.cap.textContent = isNum(full) ? `${full.toFixed(1)} Ah` + (isNum(s.capFull)?'':' '+t('cap.estimate')) : '—';
+    det.uptime.textContent = formatUptime(s.uptime);
     det.fresh.textContent = s.lastSummaryTs ? t('det.fresh', {pack:agoText(s.lastSummaryTs, now), cells:agoText(s.lastCellsTs, now)}) : '—';
     det.disconnect.hidden = false;
     det.disconnect.textContent = t('btn.disconnect');
@@ -614,13 +682,14 @@ function renderDetails(v){
     det.kind.textContent = [...new Set(batteries.map(b=>b.driver?.kind).filter(Boolean))].join(', ') || '—';
     det.model.textContent = '—';
     det.cap.textContent = isNum(agg.capFull) ? `${agg.capFull.toFixed(1)} Ah` : isNum(agg.energyFullWh) ? formatWh(agg.energyFullWh) : '—';
+    det.uptime.textContent = '—';
     det.fresh.textContent = agg.lastSummaryTs ? t('det.fresh', {pack:agoText(agg.lastSummaryTs, now), cells:agoText(agg.lastCellsTs, now)}) : '—';
     det.disconnect.hidden = false;
     det.disconnect.textContent = t('det.disconnectAll');
     rawInfo.textContent = batteries.map(compileBatInfo).join('\n\n');
   } else {
     det.name.textContent = '—'; det.kind.textContent = t('det.notConnected'); det.model.textContent = '—';
-    det.cap.textContent = '—'; det.fresh.textContent = '—';
+    det.cap.textContent = '—'; det.uptime.textContent = '—'; det.fresh.textContent = '—';
     det.disconnect.hidden = true;
     rawInfo.textContent = compileBatInfo(null);
   }
@@ -721,20 +790,61 @@ const dlg = $('#dlg-picker');
 const recentList = $('#recent-list');
 const pickerStatus = $('#picker-status');
 
+let supportsDisplayTransition;
+function canTransitionDisplay(){
+  if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+  if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) return false;
+  const probe = document.createElement('div');
+  probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+  document.body.appendChild(probe);
+  getComputedStyle(probe).display;
+  probe.style.display = 'none';
+  supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+  probe.remove();
+  return supportsDisplayTransition;
+}
+function supportsTopLayerExit(){ return !!(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay()); }
+async function closePicker(){
+  if (!dlg.open) return;
+  if (!supportsTopLayerExit()){
+    dlg.setAttribute('data-closing', '');
+    const anims = dlg.getAnimations ? dlg.getAnimations({ subtree: true }) : [];
+    if (anims.length){
+      await Promise.race([Promise.allSettled(anims.map(a => a.finished)), new Promise(r => setTimeout(r, 400))]);
+    }
+    if (!dlg.hasAttribute('data-closing')) return;
+    dlg.removeAttribute('data-closing');
+  }
+  dlg.close();
+}
+
 function openPicker(msg){
+  dlg.removeAttribute('data-closing');
   pickerStatus.textContent = msg || '';
   recentList.hidden = true;
   if (!dlg.open) dlg.showModal();
 }
 btnBtEl.addEventListener('click', ()=> openPicker());
 $('#cellsConnect').addEventListener('click', ()=> openPicker());
-$('#btn-close-picker').addEventListener('click', ()=> dlg.close());
+$('#btn-close-picker').addEventListener('click', ()=> closePicker());
+dlg.addEventListener('cancel', (ev)=>{
+  if (!supportsTopLayerExit()){ ev.preventDefault(); closePicker(); }
+});
+/* Light-dismiss fallback for browsers without <dialog closedby="any"> support (e.g. Safari). */
+if (!(window.HTMLDialogElement && 'closedBy' in window.HTMLDialogElement.prototype)){
+  dlg.addEventListener('click', (ev)=>{
+    if (ev.target !== dlg) return;
+    const r = dlg.getBoundingClientRect();
+    if (ev.clientY >= r.top && ev.clientY <= r.bottom && ev.clientX >= r.left && ev.clientX <= r.right) return;
+    closePicker();
+  });
+}
 
 async function connectFromPicker(device, advertise){
   pickerStatus.textContent = t('status.connecting', {name:devName(device)});
   try{
     await addBattery(device, {advertise});
-    dlg.close();
+    closePicker();
   }catch(err){
     pickerStatus.textContent = t('picker.failed', {msg:connectErrMsg(err)});
   }
@@ -809,12 +919,49 @@ async function autoConnectOnLoad(){
   openPicker(t('picker.hint'));
 }
 
+/* ================= Theme ================= */
+const themeSelect = $('#themeSelect');
+const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+const darkMedia = window.matchMedia?.('(prefers-color-scheme: dark)');
+
+function readThemePref(){
+  const v = storageGet(STORAGE_KEYS.theme, '');
+  return (v === 'light' || v === 'dark') ? v : 'auto';
+}
+function updateThemeLabel(){
+  const sys = darkMedia?.matches ? t('det.themeDark') : t('det.themeLight');
+  themeSelect.options[0].textContent = t('det.themeAuto', { mode: sys });
+}
+function applyTheme(pref = readThemePref()){
+  const content = pref === 'auto' ? 'light dark' : pref;
+  if (colorSchemeMeta) colorSchemeMeta.content = content;
+  const resolvedDark = pref === 'dark' || (pref === 'auto' && !!darkMedia?.matches);
+  document.querySelectorAll('meta[name="theme-color"]').forEach(m => {
+    if (pref === 'auto') m.content = m.media.includes('dark') ? '#080c14' : '#f1f5f9';
+    else m.content = resolvedDark ? '#080c14' : '#f1f5f9';
+  });
+  themeSelect.value = pref;
+  updateThemeLabel();
+  requestAnimationFrame(()=>{ chart.draw(); if (activeTab === 'log') log.setActive(true); });
+}
+themeSelect.addEventListener('change', ()=>{
+  const pref = themeSelect.value;
+  try{
+    if (pref === 'light' || pref === 'dark') localStorage.setItem(STORAGE_KEYS.theme, pref);
+    else localStorage.removeItem(STORAGE_KEYS.theme);
+  }catch{}
+  applyTheme(pref);
+});
+darkMedia?.addEventListener?.('change', ()=>{ updateThemeLabel(); if (readThemePref() === 'auto') applyTheme('auto'); });
+window.addEventListener('storage', (ev)=>{ if (ev.key === STORAGE_KEYS.theme) applyTheme(); });
+
 /* ================= Language ================= */
 const langSelect = $('#langSelect');
 function applyLanguage(){
   applyStaticI18n();
   langSelect.options[0].textContent = t('det.langAuto', {lang: LANG_NAMES[detectLang()]});
   langSelect.value = getLangPref();
+  updateThemeLabel();
   overviewCards.clear(); overviewEl.replaceChildren(); // rebuilt with translated labels
   log.applyLanguage();
   render();
@@ -823,6 +970,7 @@ langSelect.addEventListener('change', ()=>{ setLangPref(langSelect.value); apply
 window.addEventListener('languagechange', ()=>{ refreshAutoLang(); applyLanguage(); });
 
 /* ================= Init ================= */
+applyTheme();
 applyLanguage();
 setChartMetric(METRICS[storageGet(STORAGE_KEYS.metric, 'w')] ? storageGet(STORAGE_KEYS.metric, 'w') : 'w');
 setTab(storageGet(STORAGE_KEYS.tab, 'cells'));

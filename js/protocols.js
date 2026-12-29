@@ -186,6 +186,18 @@ export function parseJk02(d,off){
   if (!(totalV >= 1.5*act.length && totalV <= 5.0*act.length)) return null;
   if (Math.abs(totalV - sum) > Math.max(0.5, sum*0.1)) return null;
 
+  // Per-cell balance wire resistance (mΩ, u16 at offset 64 for 24S or 80 for 32S)
+  const resOff = off ? 80 : 64;
+  const cellRes = [];
+  let hasRes = false;
+  if (d.length >= resOff + nCells * 2){
+    for (let i=0;i<nCells;i++){
+      const r = jk.u16(d, resOff + i * 2);
+      cellRes.push(r > 0 && r < 10000 ? r : NaN);
+      if (cells[i] > 0 && r > 0 && r < 10000) hasRes = true;
+    }
+  }
+
   const current = jk.s32(d,126+off) * 0.001;
   let temp1 = jk.s16(d,130+off)*0.1, temp2 = jk.s16(d,132+off)*0.1;
   let tmos = off ? jk.s16(d,112+off)*0.1 : jk.s16(d,134+off)*0.1;
@@ -199,13 +211,30 @@ export function parseJk02(d,off){
   const errPos = off ? 134+off : 136+off;
   const errMask = (d[errPos]<<8) | d[errPos+1];
   const extMask = off && d.length > errPos+2 ? d[errPos+2] : 0;
+  const balCurrent = jk.s16(d, 138+off) * 0.001;
+  const balStatus = d[140+off];
   const soc = d[141+off];
   const runtime = d.length >= 166+off ? jk.u32(d,162+off) : 0;
+  // MOSFET status: JK_BXAXS_XP (off=32) uses separate bytes 198=CHG, 199=DSG; JK_B1A24S_P/32S_P uses bitmask at 166+off
+  let chgMos, dsgMos;
+  if (d.length > 167+off){
+    const m0 = d[166+off], m1 = d[167+off];
+    if (off && (runtime > 0 || sensorMask > 0 || m0 > 0 || m1 > 0)){
+      if (m0 <= 1 && m1 <= 1){ chgMos = m0 === 1; dsgMos = m1 === 1; }
+      else if (m0 <= 3 && m1 === 0){ chgMos = !!(m0 & 1); dsgMos = !!(m0 & 2); }
+    } else if (!off && m0 > 0 && m0 <= 3){
+      chgMos = !!(m0 & 1); dsgMos = !!(m0 & 2);
+    }
+  }
   return {
     jkLayout: off,
-    cells, totalV, current, temp1, temp2,
+    cells,
+    cellRes: hasRes ? cellRes : undefined,
+    totalV, current, temp1, temp2,
     tmos: (tmos > -40 && tmos < 150) ? tmos : NaN,
-    balancing: d[140+off] !== 0x00,
+    balancing: balStatus !== 0x00,
+    balCurrent: Math.abs(balCurrent) < 50 ? balCurrent : NaN,
+    chgMos, dsgMos,
     soc: soc <= 100 ? soc : NaN,
     capRem: jk.u32(d,142+off)*0.001,
     capFull: jk.u32(d,146+off)*0.001 || NaN,
@@ -313,6 +342,7 @@ export function parseJbdHwInfo(d){
   const tempCnt = Math.min(d[22], 6, Math.floor((d.length-23)/2));
   const temps=[]; for(let i=0;i<tempCnt;i++) temps.push((jbd.u16(d,23+i*2)-2731)*0.1);
   const errMask = jbd.u16(d,16);
+  const fet = d[20];
   return {
     totalV: jbd.u16(d,0)*0.01,
     current: jbd.s16(d,2)*0.01,
@@ -320,6 +350,8 @@ export function parseJbdHwInfo(d){
     capFull: jbd.u16(d,6)*0.01 || NaN,
     cycles: jbd.u16(d,8),
     balancing: jbd.u32(d,12) !== 0,
+    chgMos: !!(fet & 1),
+    dsgMos: !!(fet & 2),
     errors: jbdErrors(errMask),
     soc: d[19],
     temp1: temps[0] ?? NaN, temp2: temps[1] ?? NaN, tmos: temps[2] ?? NaN,

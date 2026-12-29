@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1017" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#f3f6fa" media="(prefers-color-scheme: light)" />
-  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#080c14" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f1f5f9" media="(prefers-color-scheme: light)" />
+  <meta name="color-scheme" content="light dark" />
+  <script>try{const s=localStorage.getItem('ui:theme');if(s==='light'||s==='dark')document.querySelector('meta[name="color-scheme"]').content=s;}catch{}</script>
   <meta name="description" content="Монитор BMS JK / JBD через Web Bluetooth: напряжение, ток, SOC, ячейки, графики." />
   <title>Battery monitor — Web Bluetooth</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
@@ -21,6 +22,12 @@
     <symbol id="i-pause" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M9 6v12M15 6v12"/></symbol>
     <symbol id="i-offline" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></g></symbol>
     <symbol id="i-battery" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2"/></g></symbol>
+    <symbol id="i-volt" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></symbol>
+    <symbol id="i-amp" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-cap" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6.5" width="17" height="11" rx="2"/><path d="M22 10.5v3M6 10v4M10 10v4"/></g></symbol>
+    <symbol id="i-delta" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 4 3 19h18L12 4z"/></symbol>
+    <symbol id="i-temp" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M14 14.76V5a2 2 0 1 0-4 0v9.76a4 4 0 1 0 4 0z"/></symbol>
+    <symbol id="i-cycles" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-15.5-6.36L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.36L21 16"/><path d="M16 16h5v5"/></g></symbol>
   </svg>
 
   <div class="app" id="app">
@@ -84,37 +91,39 @@
 
         <div class="metrics">
           <div class="tile">
-            <div class="tile-label" data-i18n="tile.voltage">Напряжение</div>
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-volt"/></svg><span data-i18n="tile.voltage">Напряжение</span></div>
             <div class="tile-value num"><span id="voltVal">—</span><span class="unit">V</span></div>
           </div>
-          <div class="tile">
-            <div class="tile-label" data-i18n="tile.current">Ток</div>
+          <div class="tile" id="ampTile">
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-amp"/></svg><span data-i18n="tile.current">Ток</span></div>
             <div class="tile-value num"><span id="ampVal">—</span><span class="unit">A</span></div>
           </div>
           <div class="tile">
-            <div class="tile-label" data-i18n="tile.remaining">Остаток</div>
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-cap"/></svg><span data-i18n="tile.remaining">Остаток</span></div>
             <div class="tile-value num"><span id="capRemVal">—</span><span class="unit" id="capRemUnit">Ah</span></div>
             <div class="tile-sub num" id="capFullSub">&nbsp;</div>
           </div>
           <div class="tile" id="deltaTile">
-            <div class="tile-label" data-i18n="tile.imbalance">Разбаланс ячеек</div>
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-delta"/></svg><span data-i18n="tile.imbalance">Разбаланс ячеек</span></div>
             <div class="tile-value num"><span id="deltaVal">—</span><span class="unit">mV</span></div>
             <div class="tile-sub num" id="deltaSub">&nbsp;</div>
           </div>
           <div class="tile" id="tempTile">
-            <div class="tile-label"><span data-i18n="tile.temp">Температура</span> <span style="opacity:.7" data-i18n="tile.tempMax">(макс.)</span></div>
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-temp"/></svg><span data-i18n="tile.temp">Температура</span> <span class="tile-hint" data-i18n="tile.tempMax">(макс.)</span></div>
             <div class="tile-value num"><span id="tempsVal">—</span><span class="unit">°C</span></div>
             <div class="tile-sub num" id="tempsSub">&nbsp;</div>
           </div>
           <div class="tile">
-            <div class="tile-label" data-i18n="tile.cycles">Циклы</div>
+            <div class="tile-label"><svg aria-hidden="true"><use href="#i-cycles"/></svg><span data-i18n="tile.cycles">Циклы</span></div>
             <div class="tile-value num"><span id="cyclesVal">—</span></div>
             <div class="tile-sub num" id="cyclesSub">&nbsp;</div>
           </div>
         </div>
 
         <div class="chips">
-          <div class="chip" id="balancingPill"><span class="dot"></span><span id="balancingText">Балансировка выкл.</span></div>
+          <div class="chip" id="balancingPill"><span class="dot"></span><span id="balancingText">Балансировка выкл.</span><span class="chip-meta num" id="balancingCurr" hidden></span></div>
+          <div class="chip" id="mosChgPill" hidden><span class="dot"></span><span id="mosChgText">Заряд MOS</span></div>
+          <div class="chip" id="mosDsgPill" hidden><span class="dot"></span><span id="mosDsgText">Разряд MOS</span></div>
           <div class="chip ok" id="errorsPill"><span class="dot"></span><span id="errorsText">Ошибок нет</span></div>
         </div>
       </section>
@@ -153,10 +162,17 @@
                 <button data-metric="i" aria-pressed="false" data-i18n="metric.i">Ток</button>
                 <button data-metric="v" aria-pressed="false" data-i18n="metric.v">Напряжение</button>
                 <button data-metric="soc" aria-pressed="false">SOC</button>
+                <button data-metric="d" aria-pressed="false" data-i18n="metric.d">Δ ячеек</button>
+                <button data-metric="tc" aria-pressed="false" data-i18n="metric.tc">Темп.</button>
               </div>
               <div class="chart-now" id="chartNow"></div>
             </div>
             <div id="chartWrap"><canvas id="chart" aria-label="График" data-i18n-aria="chart.aria"></canvas></div>
+            <div class="chart-stats" id="chartStats" hidden>
+              <div class="stat"><div class="stat-label" data-i18n="cells.min">Мин</div><div class="stat-val num" id="chartMin">—</div></div>
+              <div class="stat"><div class="stat-label" data-i18n="cells.avg">Сред</div><div class="stat-val num" id="chartAvg">—</div></div>
+              <div class="stat"><div class="stat-label" data-i18n="cells.max">Макс</div><div class="stat-val num" id="chartMax">—</div></div>
+            </div>
           </div>
 
           <div id="tab-session" class="panel" role="tabpanel" aria-labelledby="tab-session-btn">
@@ -286,6 +302,7 @@
               <dt data-i18n="det.protocol">Протокол</dt><dd id="detKind">—</dd>
               <dt data-i18n="det.model">Модель</dt><dd id="detModel">—</dd>
               <dt data-i18n="det.capacity">Ёмкость</dt><dd id="detCap" class="num">—</dd>
+              <dt data-i18n="det.uptime">Время работы</dt><dd id="detUptime" class="num">—</dd>
               <dt data-i18n="det.data">Данные</dt><dd id="detFresh" class="num">—</dd>
             </dl>
             <button class="btn btn-danger" id="btn-disconnect" hidden>Отключить</button>
@@ -301,6 +318,14 @@
             </div>
             <div id="settingsBlock" class="settings">
               <div class="section-title" data-i18n="det.settings">Настройки</div>
+              <label class="setting">
+                <div data-i18n="det.theme">Тема</div>
+                <select id="themeSelect" class="select">
+                  <option value="auto"></option>
+                  <option value="dark" data-i18n="det.themeDark">Тёмная</option>
+                  <option value="light" data-i18n="det.themeLight">Светлая</option>
+                </select>
+              </label>
               <label class="setting">
                 <div data-i18n="det.language">Язык</div>
                 <select id="langSelect" class="select">
@@ -337,10 +362,10 @@
     <footer id="counter" class="counter" hidden></footer>
 
     <!-- Picker -->
-    <dialog id="dlg-picker">
+    <dialog id="dlg-picker" closedby="any" aria-labelledby="dlgPickerTitle">
       <div class="dlg-head">
         <div class="dlg-icon"><svg><use href="#i-bt"/></svg></div>
-        <h3 class="dlg-title" data-i18n="dlg.title">Подключение JK / JBD</h3>
+        <h3 class="dlg-title" id="dlgPickerTitle" data-i18n="dlg.title">Подключение JK / JBD</h3>
       </div>
       <p class="dlg-text" data-i18n="dlg.text">Выберите BMS в системном окне. PIN, если спросят, обычно 123456. Web Bluetooth не умеет фоновое сканирование — только системный выбор устройства.</p>
       <div class="dlg-actions">

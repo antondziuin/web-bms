@@ -370,9 +370,35 @@ test('offline mode: suggestion banner, opt-in, works without the server', async 
   await page.click('#btn-close-picker');
   await page.click('#tab-details-btn');
   await page.click('#offlineChk'); // turning it off unregisters the worker and clears the cache
-  await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistrations()).length === 0);
+  await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistrations()).length === 0
+    && (await caches.keys()).filter(k => k.startsWith('web-bms-')).length === 0);
   assert.deepEqual(await page.evaluate(async () => (await caches.keys()).filter(k => k.startsWith('web-bms-'))), []);
   await ctx.close();
+});
+
+test('theme override, MOSFET chips, cell wire resistance, and extended chart stats', async () => {
+  const { page, done } = await openApp('?devices=jk:JK-4S&granted=1', { locale: 'uk-UA' });
+  await waitText(page, '#statusBar', 'JK-4S · JK');
+  await waitText(page, '#voltVal', '13.21');
+  // Cell deviation and JK wire resistance (50 mΩ from jk02 fixture)
+  assert.match(await text(page, '#cellsSimple .cell-card .cell-res'), /50 mΩ/);
+  assert.match(await text(page, '#cellsSimple .cell-card .cell-dev'), /mV/);
+  // Extended live chart metrics (Δ cells, Temp) and Min/Avg/Max summary
+  await page.click('#tab-chart-btn');
+  for (const m of ['d', 'tc', 'w']) await page.click(`#chartMetric [data-metric=${m}]`);
+  assert.equal(await visible(page, '#chartStats'), true);
+  assert.match(await text(page, '#chartMin'), /W$/);
+  // 3-state theme selector updates <meta name="color-scheme"> and persists across reload
+  await page.click('#tab-details-btn');
+  assert.equal(await page.getAttribute('meta[name="color-scheme"]', 'content'), 'light dark');
+  await page.selectOption('#themeSelect', 'light');
+  assert.equal(await page.getAttribute('meta[name="color-scheme"]', 'content'), 'light');
+  await page.reload();
+  assert.equal(await page.getAttribute('meta[name="color-scheme"]', 'content'), 'light');
+  await page.click('#tab-details-btn');
+  await page.selectOption('#themeSelect', 'auto');
+  assert.equal(await page.getAttribute('meta[name="color-scheme"]', 'content'), 'light dark');
+  await done();
 });
 
 test('browser without Web Bluetooth', async () => {

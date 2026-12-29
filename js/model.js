@@ -10,13 +10,14 @@ export const CHG = { MIN_CHG_A: 0.10, MIN_SOC: 1, IDLE_A: 0.01, MIN_CHG_W: 2, ID
    their voltages, currents and Ah cannot be averaged or added up, only watts and watt-hours can. */
 export const SAME_BUS_RATIO = 1.15;
 
-const NUMERIC_KEYS = ['totalV','current','soc','capRem','capFull','cycles','temp1','temp2','tmos','cfgSoc0mV','cfgSoc100mV','cfgUvpMv','cfgOvpMv'];
+const NUMERIC_KEYS = ['totalV','current','soc','capRem','capFull','cycles','temp1','temp2','tmos','balCurrent','cfgSoc0mV','cfgSoc100mV','cfgUvpMv','cfgOvpMv'];
 
 export function createState(){
   return {
     totalV:NaN, current:NaN, soc:NaN, capRem:NaN, capFull:NaN, cycles:NaN,
-    temp1:NaN, temp2:NaN, tmos:NaN,
-    balancing:false, errors:'OK', cells:[], model:'',
+    temp1:NaN, temp2:NaN, tmos:NaN, balCurrent:NaN,
+    balancing:false, chgMos:undefined, dsgMos:undefined,
+    errors:'OK', cells:[], cellRes:[], model:'',
     lastCellsTs:0, lastSummaryTs:0,
     cfgSoc0mV:NaN, cfgSoc100mV:NaN, cfgUvpMv:NaN, cfgOvpMv:NaN,
     uptime:NaN, uptimeAt:0,
@@ -31,11 +32,14 @@ export function applyUpdate(state, p, now = Date.now()){
   if (!p) return res;
   for (const k of NUMERIC_KEYS) if (isNum(p[k])) state[k] = p[k];
   if (typeof p.balancing === 'boolean') state.balancing = p.balancing;
+  if (typeof p.chgMos === 'boolean') state.chgMos = p.chgMos;
+  if (typeof p.dsgMos === 'boolean') state.dsgMos = p.dsgMos;
   if (typeof p.errors === 'string' && p.errors) state.errors = p.errors;
   if (typeof p.model === 'string' && p.model) state.model = p.model;
   if (p.bmsSettings){ state.bmsSettings = p.bmsSettings; state.bmsSettingsAt = now; }
   if (isNum(p.uptime)){ state.uptime = p.uptime; state.uptimeAt = now; } // JK run time, to date logbook entries
   if (Array.isArray(p.cells) && p.cells.length){ state.cells = p.cells.slice(0, MAX_CELLS); state.lastCellsTs = now; res.cells = true; }
+  if (Array.isArray(p.cellRes) && p.cellRes.length) state.cellRes = p.cellRes.slice(0, MAX_CELLS);
   if (isNum(p.totalV) || isNum(p.current)){ state.lastSummaryTs = now; res.summary = true; }
   return res;
 }
@@ -124,6 +128,10 @@ export function aggregateStates(states, isLive = () => true){
   else { const socs = packs.map(s=>s.soc).filter(isNum); agg.soc = socs.length ? socs.reduce((a,b)=>a+b,0) / socs.length : NaN; }
   agg.temp1 = maxOf('temp1'); agg.temp2 = maxOf('temp2'); agg.tmos = maxOf('tmos');
   agg.balancing = states.some(s=>s.balancing);
+  const chgList = packs.map(s=>s.chgMos).filter(v => typeof v === 'boolean');
+  const dsgList = packs.map(s=>s.dsgMos).filter(v => typeof v === 'boolean');
+  if (chgList.length) agg.chgMos = chgList.every(Boolean);
+  if (dsgList.length) agg.dsgMos = dsgList.every(Boolean);
   agg.lastSummaryTs = Math.max(...packs.map(s=>s.lastSummaryTs));
   agg.lastCellsTs = Math.max(0, ...states.map(s=>s.lastCellsTs));
   return agg;

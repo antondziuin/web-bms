@@ -38,6 +38,23 @@ export function createChart(canvas, wrap, nowEl, getPoints, opts = {}){
     ctx.closePath();
   }
 
+  /* Resolves a CSS custom property (including light-dark()) to a Canvas-compatible rgb()/rgba() string. */
+  function resolveColor(prop, fallback = '#3b82f6'){
+    const prev = canvas.style.color;
+    canvas.style.color = `var(${prop}, ${fallback})`;
+    const out = getComputedStyle(canvas).color;
+    canvas.style.color = prev;
+    return out || fallback;
+  }
+  function withAlpha(color, alpha){
+    const m = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+    if (m) return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${alpha})`;
+    if (color.startsWith('#') && color.length === 7){
+      return color + Math.round(alpha * 255).toString(16).padStart(2, '0');
+    }
+    return color;
+  }
+
   function draw(){
     const metric = METRICS[metricKey];
     const pts = getPoints().filter(p=>isNum(metric.get(p)));
@@ -45,19 +62,29 @@ export function createChart(canvas, wrap, nowEl, getPoints, opts = {}){
     if (nowEl) nowEl.innerHTML = n ? `${t('chart.now')} <b>${metric.get(pts[n-1]).toFixed(metric.now)} ${metric.unit}</b>` : '';
     const gapMs = opts.gapMs ? opts.gapMs() : CHART_GAP_MS;
 
+    const rawVals = n ? pts.map(metric.get) : null;
+    if (opts.onStats){
+      if (rawVals){
+        const rMin = Math.min(...rawVals), rMax = Math.max(...rawVals);
+        const rAvg = rawVals.reduce((a,b)=>a+b,0) / n;
+        opts.onStats({ min: rMin, avg: rAvg, max: rMax, metric });
+      } else {
+        opts.onStats(null);
+      }
+    }
+
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
     ctx.clearRect(0,0,w,h);
-    const css = getComputedStyle(canvas);
-    const color = css.getPropertyValue(metric.color).trim() || '#3b82f6';
-    const cGrid = css.getPropertyValue('--chart-grid').trim();
-    const cAxis = css.getPropertyValue('--chart-axis').trim();
-    const cText = css.getPropertyValue('--chart-text').trim();
-    const cSurface = css.getPropertyValue('--surface').trim();
-    const cTextStrong = css.getPropertyValue('--text').trim();
+    const color = resolveColor(metric.color, '#3b82f6');
+    const cGrid = resolveColor('--chart-grid', 'rgba(148,163,184,.12)');
+    const cAxis = resolveColor('--chart-axis', 'rgba(148,163,184,.35)');
+    const cText = resolveColor('--chart-text', '#8a9dba');
+    const cSurface = resolveColor('--surface', '#121a26');
+    const cTextStrong = resolveColor('--text', '#e8eef6');
 
     let min = 0, max = 1;
-    if (n){ const vals = pts.map(metric.get); min = Math.min(...vals); max = Math.max(...vals); }
+    if (rawVals){ min = Math.min(...rawVals); max = Math.max(...rawVals); }
     if (metricKey==='soc'){ min = Math.max(0, Math.min(min, max-10)); max = Math.min(100, Math.max(max, min+10)); }
     if (max - min < 1e-6){ min -= 1; max += 1; }
     else { const pad = (max-min)*0.08; min -= pad; max += pad; }
@@ -123,7 +150,7 @@ export function createChart(canvas, wrap, nowEl, getPoints, opts = {}){
 
     // area fill
     const grad = ctx.createLinearGradient(0, PAD.t, 0, PAD.t+ph);
-    grad.addColorStop(0, color + '55'); grad.addColorStop(1, color + '00');
+    grad.addColorStop(0, withAlpha(color, 0.30)); grad.addColorStop(1, withAlpha(color, 0));
     const baseY = (min < 0 && max > 0) ? Y(0) : PAD.t + ph; // why: заливка к нулю, если он в диапазоне, иначе к низу
     for (const s of segs){
       if (s.length < 2) continue;
@@ -141,9 +168,14 @@ export function createChart(canvas, wrap, nowEl, getPoints, opts = {}){
       s.forEach((p,i)=>{ const x = X(p.t), y = Y(metric.get(p)); if (i) ctx.lineTo(x,y); else ctx.moveTo(x,y); });
       ctx.stroke();
     }
-    // last point
+    // last point with subtle halo
     const last = pts[n-1];
-    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(X(last.t), Y(metric.get(last)), 3.5, 0, Math.PI*2); ctx.fill();
+    const lx = X(last.t), ly = Y(metric.get(last));
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lx, ly, 7.5, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lx, ly, 3.5, 0, Math.PI*2); ctx.fill();
 
     // hover tooltip
     if (hoverX !== null && hoverX >= PAD.l - 10 && hoverX <= PAD.l + pw + 10){

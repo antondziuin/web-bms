@@ -129,13 +129,24 @@ test('JK02: runtime uptime, tempSensorAbsent mask, 32S extended alarms and layou
 
   const f32 = jk02({ layout: 32, cells: Array.from({ length: 16 }, () => 3350) });
   // runtime at offset 194, extended alarm byte at 168: bit 0 (Charge MOS Abnormal) + bit 3 (0x08 Modify PWD, ignored)
+  // cellWireRes at offset 80 (u16 mΩ), equCurrent at 170 (s16 mA), chargeStatus at 198, dischargeStatus at 199
+  f32.splice(80, 2, ...le16(52));
+  f32.splice(82, 2, ...le16(48));
+  f32.splice(170, 2, ...le16(1850));
   f32.splice(194, 4, ...le32(654321));
   f32[168] = 0x01 | 0x08;
+  f32[198] = 1;
+  f32[199] = 0;
   f32[299] = sumCrc(f32, 299);
   const p32 = parseJkFrame(f32, 32);
   assert.equal(p32.jkLayout, 32);
   assert.equal(p32.uptime, 654321);
   assert.equal(p32.errors, 'Charge MOS Abnormal');
+  assert.equal(p32.cellRes[0], 52);
+  assert.equal(p32.cellRes[1], 48);
+  close(p32.balCurrent, 1.85);
+  assert.equal(p32.chgMos, true);
+  assert.equal(p32.dsgMos, false);
 });
 
 test('JK04: full JK_B1A24S float32/f64 telemetry frame', () => {

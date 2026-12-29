@@ -14,9 +14,14 @@ async function register(){
   await navigator.serviceWorker.ready;
   return reg;
 }
+async function clearCaches(){
+  if (!('caches' in window)) return;
+  for (const key of await caches.keys()) if (key.startsWith('web-bms-')) await caches.delete(key);
+}
 async function unregister(){
+  await clearCaches();
   for (const reg of await navigator.serviceWorker.getRegistrations()) await reg.unregister();
-  if ('caches' in window) for (const key of await caches.keys()) if (key.startsWith('web-bms-')) await caches.delete(key);
+  await clearCaches();
 }
 
 export function initOffline(){

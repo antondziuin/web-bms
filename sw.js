@@ -1,6 +1,6 @@
 /* Service worker for offline use. Registered only when the user enables "Work offline".
    Network-first: online users always get the latest deploy; offline falls back to the cached copy. */
-const CACHE = 'web-bms-v4';
+const CACHE = 'web-bms-v5';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest', './icon.svg', './css/styles.css',
   './js/app.js', './js/ble.js', './js/bmsmemory.js', './js/bmssettings.js', './js/counter.js', './js/chart.js', './js/i18n.js', './js/log.js',
