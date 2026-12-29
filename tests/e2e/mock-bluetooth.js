@@ -5,7 +5,7 @@
    manualSummary=1 (JBD summaries only when explicitly emitted by a test). */
 (() => {
   const params = new URLSearchParams(location.search);
-  if (params.has('nobt')) return;
+  if (params.has('nobt')){ delete Object.getPrototypeOf(navigator).bluetooth; return; }
 
   const PRESETS = {
     jbd: [

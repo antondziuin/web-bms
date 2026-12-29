@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { jbdBuildRead, makeJbdFramer, parseJbdFrame, jbdErrors, jkBuildCmd, makeJkFramer, parseJkFrame, parseJk02, parseJk04, sumCrc } from '../../js/protocols.js';
-import { jbdHwInfo, jbdCells, jbdVersion, jbdFrame, jk02, jkSettings, jkDeviceInfo, chunks, le16 } from '../fixtures/frames.mjs';
+import { jbdHwInfo, jbdCells, jbdVersion, jbdFrame, jk02, jkSettings, jkDeviceInfo, chunks, le16, le32 } from '../fixtures/frames.mjs';
 
 const close = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} ≉ ${b}`);
 function collect(makeFramer, parts){
@@ -99,6 +99,73 @@ test('JK framer: chunked frames, back-to-back frames, resync after corruption', 
   const frames = collect(makeJkFramer, chunks(stream, 20));
   assert.deepEqual(frames.map(f => f[4]), [0x02, 0x01]);
   assert.equal(frames[0].length, 300);
+});
+
+test('JK framer: immediate resync on truncated frame and 20-byte ACK handling', () => {
+  const truncated = jk02().slice(0, 260);
+  const valid = jk02({ soc: 88 });
+  const ack = jkBuildCmd(0xC8, 1, 1); // 20-byte AA 55 90 EB ... sum8 response frame
+  const badAck = Uint8Array.from(ack); badAck[19] ^= 0xFF;
+  const out = [], acks = [];
+  const push = makeJkFramer(f => out.push(f), a => acks.push(a));
+  // Feed truncated (260 B) + valid (300 B) in 20-byte chunks: must emit immediately once valid finishes (560 B total)
+  for (const part of chunks([...ack, ...truncated, ...valid, ...badAck, ...ack], 20)) push(Uint8Array.from(part));
+  assert.equal(out.length, 1);
+  assert.equal(parseJkFrame(out[0]).soc, 88);
+  assert.equal(acks.length, 2);
+  assert.equal(acks[0][4], 0xC8);
+});
+
+test('JK02: runtime uptime, tempSensorAbsent mask, 32S extended alarms and layout hint', () => {
+  const f24 = jk02({ t1: 250, t2: 260, tmos: 300 });
+  // runtime at offset 162 (u32 LE) = 123456 s; tempSensorAbsent at offset 182 = 0b011 (MOS + T1 present, T2 absent)
+  f24.splice(162, 4, ...le32(123456));
+  f24[182] = 0b011;
+  f24[299] = sumCrc(f24, 299);
+  const p24 = parseJkFrame(f24, 0);
+  assert.equal(p24.uptime, 123456);
+  close(p24.tmos, 30); close(p24.temp1, 25);
+  assert.ok(Number.isNaN(p24.temp2), 'unplugged T2 masked by tempSensorAbsent');
+
+  const f32 = jk02({ layout: 32, cells: Array.from({ length: 16 }, () => 3350) });
+  // runtime at offset 194, extended alarm byte at 168: bit 0 (Charge MOS Abnormal) + bit 3 (0x08 Modify PWD, ignored)
+  f32.splice(194, 4, ...le32(654321));
+  f32[168] = 0x01 | 0x08;
+  f32[299] = sumCrc(f32, 299);
+  const p32 = parseJkFrame(f32, 32);
+  assert.equal(p32.jkLayout, 32);
+  assert.equal(p32.uptime, 654321);
+  assert.equal(p32.errors, 'Charge MOS Abnormal');
+});
+
+test('JK04: full JK_B1A24S float32/f64 telemetry frame', () => {
+  const f = new Uint8Array(300);
+  f.set([0x55, 0xAA, 0xEB, 0x90, 0x02, 0x01], 0);
+  const dv = new DataView(f.buffer);
+  for (let i = 0; i < 4; i++) dv.setFloat32(6 + i * 4, 3.325, true);
+  f[220] = 1; // balancing
+  dv.setFloat64(230, 13.30, true); // batVol
+  dv.setFloat64(238, -8.5, true);  // batCurrent
+  dv.setFloat32(246, 24.5, true);  // temp1
+  dv.setFloat32(250, 25.5, true);  // temp2
+  dv.setFloat32(254, 31.0, true);  // tmos
+  f[261] = 82; // soc
+  dv.setUint32(262, 82000, true);  // capRem mAh
+  dv.setUint32(266, 100000, true); // capFull mAh
+  dv.setUint32(270, 19, true);     // cycles
+  dv.setUint32(286, 4200, true);   // runtime
+  f[299] = sumCrc(f, 299);
+  const p = parseJkFrame(f, 4);
+  assert.equal(p.jkLayout, 4);
+  close(p.totalV, 13.3, 1e-4);
+  close(p.current, -8.5, 1e-4);
+  close(p.temp1, 24.5, 1e-3); close(p.temp2, 25.5, 1e-3); close(p.tmos, 31.0, 1e-3);
+  assert.equal(p.balancing, true);
+  assert.equal(p.soc, 82);
+  close(p.capRem, 82); close(p.capFull, 100);
+  assert.equal(p.cycles, 19);
+  assert.equal(p.uptime, 4200);
+  assert.equal(p.errors, 'OK');
 });
 
 import { parseJkLogbook, jkLogEventName, jbdBuildWrite, JBD_PROTECTION_KEYS } from '../../js/protocols.js';

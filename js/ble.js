@@ -16,27 +16,94 @@ async function writeChr(chr, frame){
   }
 }
 
-export function makeWriter(chr){
+/* JK BLE timings modeled after the native enjPower/JK app:
+   - 50 ms after CCCD enable (BleService.enableBle)
+   - 20 ms minimum gap between writes so writeWithoutResponse packets do not collide in the BLE-UART chip
+   - serialized 0x96 → 0x97 handshake with fast startup/stall recovery */
+const JK_NOTIFY_SETTLE_MS = 50;
+const JK_WRITE_GAP_MS = 20;
+const JK_HANDSHAKE_WAIT_MS = 350;
+const JK_STARTUP_RETRY_MS = 1000;
+const JK_STALL_MS = 2500;
+const JK_WATCHDOG_TICK_MS = 500;
+
+export function makeWriter(chr, minGapMs = 0){
   let chain = Promise.resolve();
+  let lastDone = 0;
   return frame => {
-    const p = chain.then(()=>writeChr(chr, frame));
+    const p = chain.then(async ()=>{
+      if (minGapMs > 0 && lastDone){
+        const wait = minGapMs - (Date.now() - lastDone);
+        if (wait > 0) await sleep(wait);
+      }
+      try{ await writeChr(chr, frame); }
+      finally{ lastDone = Date.now(); }
+    });
     chain = p.catch(()=>{});
     return p;
   };
 }
 
-export async function makeJk(server, onData, onRaw){
-  const svc = await server.getPrimaryService(UUID.JK_SVC);
+export async function makeJk(server, onData, onRaw, preSvc){
+  const svc = preSvc || await server.getPrimaryService(UUID.JK_SVC);
   const chr = await svc.getCharacteristic(UUID.JK_CHR);
-  const write = makeWriter(chr);
-  let lastRx = Date.now();
+  const write = makeWriter(chr, JK_WRITE_GAP_MS);
+  let startedAt = 0;
+  let lastLiveRx = 0;
+  let lastKickTs = 0;
+  let gotInfo = false;
+  let infoRetries = 0;
+  let layoutHint = undefined;
   let watchdog = null;
   let logbookWaiter = null;
+  const frameWaiters = new Map(); // frameType -> Set<resolve>
+
+  function waitFrame(types, ms){
+    return new Promise(resolve => {
+      let done = false;
+      const finish = ok => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const t of types) frameWaiters.get(t)?.delete(onMatch);
+        resolve(ok);
+      };
+      const onMatch = () => finish(true);
+      const timer = setTimeout(() => finish(false), ms);
+      for (const t of types){
+        let set = frameWaiters.get(t);
+        if (!set){ set = new Set(); frameWaiters.set(t, set); }
+        set.add(onMatch);
+      }
+    });
+  }
+  function notifyWaiters(type){
+    const set = frameWaiters.get(type);
+    if (!set) return;
+    for (const fn of [...set]) fn();
+  }
+
   const framer = makeJkFramer(frame=>{
     onRaw?.(frame);
-    const p = parseJkFrame(frame);
-    if (p?.jkLogbook){ lastRx = Date.now(); logbookWaiter?.(p.jkLogbook); logbookWaiter = null; return; }
-    if (p){ lastRx = Date.now(); onData(p); }
+    const type = frame[4];
+    const p = parseJkFrame(frame, layoutHint);
+    if (p?.jkLogbook){
+      notifyWaiters(type);
+      logbookWaiter?.(p.jkLogbook);
+      logbookWaiter = null;
+      return;
+    }
+    if (p){
+      if (type === 0x02){
+        lastLiveRx = Date.now();
+        if (p.jkLayout !== undefined) layoutHint = p.jkLayout;
+      } else if (type === 0x03){
+        gotInfo = true;
+        if (layoutHint === undefined && typeof p.model === 'string' && p.model.startsWith('JK_')) layoutHint = 32;
+      }
+      notifyWaiters(type);
+      onData(p);
+    }
   });
   function onNotify(ev){
     const view = ev.target.value;
@@ -45,30 +112,67 @@ export async function makeJk(server, onData, onRaw){
   async function start(){
     chr.addEventListener('characteristicvaluechanged', onNotify);
     await chr.startNotifications();
-    await sleep(120);
-    await write(jkBuildCmd(0x97)); // device info
-    await write(jkBuildCmd(0x96)); // settings + cell info stream
-    lastRx = Date.now();
+    await sleep(JK_NOTIFY_SETTLE_MS);
+    startedAt = Date.now();
+    lastKickTs = startedAt;
+    // Start the live stream (0x96 -> 0x01 settings + continuous 0x02 telemetry) first, then request
+    // device info (0x97 -> 0x03) once the BMS responds so the two commands never collide in BLE-UART.
+    const gotFirst = waitFrame([0x01, 0x02], JK_HANDSHAKE_WAIT_MS);
+    await write(jkBuildCmd(0x96));
+    await gotFirst;
+    if (!server.connected) return;
+    const gotDevInfo = waitFrame([0x03], JK_HANDSHAKE_WAIT_MS);
+    await write(jkBuildCmd(0x97)).catch(()=>{});
+    await gotDevInfo;
     watchdog = setInterval(()=>{
-      if (server.connected && Date.now()-lastRx>3000) write(jkBuildCmd(0x96)).catch(()=>{});
-    }, 1000);
+      if (!server.connected) return;
+      const now = Date.now();
+      if (!lastLiveRx){
+        if (now - startedAt >= JK_STARTUP_RETRY_MS && now - lastKickTs >= JK_STARTUP_RETRY_MS){
+          lastKickTs = now;
+          write(jkBuildCmd(0x96)).catch(()=>{});
+        }
+        return;
+      }
+      if (now - lastLiveRx > JK_STALL_MS && now - lastKickTs >= JK_STALL_MS){
+        lastKickTs = now;
+        write(jkBuildCmd(0x96)).catch(()=>{});
+      } else if (!gotInfo && infoRetries < 2 && now - lastKickTs >= 1000){
+        infoRetries++;
+        lastKickTs = now;
+        write(jkBuildCmd(0x97)).catch(()=>{});
+      }
+    }, JK_WATCHDOG_TICK_MS);
   }
   async function stop(){
     if (watchdog){ clearInterval(watchdog); watchdog = null; }
+    for (const set of frameWaiters.values()) for (const fn of [...set]) fn();
+    frameWaiters.clear();
+    logbookWaiter = null;
     chr.removeEventListener('characteristicvaluechanged', onNotify);
     if (server.connected){ try{ await chr.stopNotifications(); }catch{} }
   }
-  /* Event log stored in the BMS (command 0xA1 → frame 0x05). */
+  /* Event log stored in the BMS (command 0xA1 → frame 0x05), with one retry if the first packet drops. */
   async function readLogbook(){
+    let retryTimer = null;
     try{
-      return await withTimeout(new Promise(resolve => { logbookWaiter = resolve; write(jkBuildCmd(0xA1)).catch(()=>{}); }), 6000, 'No answer from the BMS');
-    }finally{ logbookWaiter = null; }
+      return await withTimeout(new Promise(resolve => {
+        logbookWaiter = resolve;
+        write(jkBuildCmd(0xA1)).catch(()=>{});
+        retryTimer = setTimeout(()=>{
+          if (logbookWaiter && server.connected) write(jkBuildCmd(0xA1)).catch(()=>{});
+        }, 2000);
+      }), 6000, 'No answer from the BMS');
+    }finally{
+      if (retryTimer) clearTimeout(retryTimer);
+      logbookWaiter = null;
+    }
   }
   return { kind:'JK', start, stop, readLogbook };
 }
 
-export async function makeJbd(server, onData, onRaw){
-  const svc = await server.getPrimaryService(UUID.JBD_SVC);
+export async function makeJbd(server, onData, onRaw, preSvc){
+  const svc = preSvc || await server.getPrimaryService(UUID.JBD_SVC);
   const chrN = await svc.getCharacteristic(UUID.JBD_NOTIFY);
   const chrC = await svc.getCharacteristic(UUID.JBD_CTRL);
   const write = makeWriter(chrC);
@@ -148,13 +252,15 @@ export async function makeJbd(server, onData, onRaw){
   return { kind:'JBD', start, stop, readCounters, readSettings };
 }
 
-/* Picks the driver by the services the BMS exposes. Error carries a code for i18n.
-   onRaw(kind, frame) optionally receives every checksum-valid frame (raw BLE log). */
+/* Picks the driver by the services the BMS exposes (probed in parallel to avoid extra GATT round-trips).
+   Error carries a code for i18n. onRaw(kind, frame) optionally receives every checksum-valid frame. */
 export async function createDriver(server, onData, onRaw){
-  const hasJBD = await server.getPrimaryService(UUID.JBD_SVC).then(()=>true,()=>false);
-  if (hasJBD) return makeJbd(server, onData, onRaw && (f => onRaw('JBD', f)));
-  const hasJK = await server.getPrimaryService(UUID.JK_SVC).then(()=>true,()=>false);
-  if (hasJK) return makeJk(server, onData, onRaw && (f => onRaw('JK', f)));
+  const [jbdRes, jkRes] = await Promise.allSettled([
+    server.getPrimaryService(UUID.JBD_SVC),
+    server.getPrimaryService(UUID.JK_SVC),
+  ]);
+  if (jbdRes.status === 'fulfilled') return makeJbd(server, onData, onRaw && (f => onRaw('JBD', f)), jbdRes.value);
+  if (jkRes.status === 'fulfilled') return makeJk(server, onData, onRaw && (f => onRaw('JK', f)), jkRes.value);
   const err = new Error('No supported services found');
   err.code = 'noServices';
   throw err;

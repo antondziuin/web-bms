@@ -13,11 +13,17 @@ export const UUID = {
 // JBD alternates the summary and cell requests once per tick.
 export const JBD_POLL_MS = 1000;
 export const JK_FRAME_SIZES = [300, 320, 352, 368, 384];
+export const JK_ACK_SIZE = 20;
 
 export function sumCrc(frame,len){ let c=0; for(let i=0;i<len;i++) c=(c+(frame[i]&0xFF))&0xFF; return c; }
 
-export function jkIndexOfHeader(a, from=0){
-  for (let i=from;i<=a.length-4;i++) if (a[i]===0x55&&a[i+1]===0xAA&&a[i+2]===0xEB&&a[i+3]===0x90) return i;
+export function jkIndexOfHeader(a, from=0, end=a.length){
+  for (let i=from;i<=end-4;i++) if (a[i]===0x55&&a[i+1]===0xAA&&a[i+2]===0xEB&&a[i+3]===0x90) return i;
+  return -1;
+}
+
+function jkIndexOfAck(a, from=0, end=a.length){
+  for (let i=from;i<=end-4;i++) if (a[i]===0xAA&&a[i+1]===0x55&&a[i+2]===0x90&&a[i+3]===0xEB) return i;
   return -1;
 }
 
@@ -29,32 +35,68 @@ export function jkBuildCmd(cmd,value=0,len=0){
   return frame;
 }
 
-export function makeJkFramer(onFrame){
-  let buf = [];
+/* Reassembles 300+ byte JK frames (55 AA EB 90) and optional 20-byte command ACKs (AA 55 90 EB)
+   in a compact Uint8Array buffer, resyncing immediately on truncated frames. */
+export function makeJkFramer(onFrame, onAck){
+  let buf = new Uint8Array(1024);
+  let len = 0;
+  function append(chunk){
+    const n = chunk.length;
+    if (!n) return;
+    if (len + n > buf.length){
+      let cap = buf.length;
+      while (cap < len + n) cap *= 2;
+      const next = new Uint8Array(cap);
+      next.set(buf.subarray(0, len));
+      buf = next;
+    }
+    buf.set(chunk, len);
+    len += n;
+  }
+  function drop(n){
+    if (n <= 0) return;
+    if (n >= len){ len = 0; return; }
+    buf.copyWithin(0, n, len);
+    len -= n;
+  }
   return function push(chunk){
-    for (const b of chunk) buf.push(b);
+    append(chunk);
     for (;;){
-      const h = jkIndexOfHeader(buf);
-      if (h < 0){ buf = buf.slice(-3); return; }
-      if (h > 0) buf = buf.slice(h);
-      if (buf.length < JK_FRAME_SIZES[0]) return;
-      const next = jkIndexOfHeader(buf, 4);
+      const h = jkIndexOfHeader(buf, 0, len);
+      const a = jkIndexOfAck(buf, 0, len);
+      if (h < 0 && a < 0){ if (len > 3) drop(len - 3); return; }
+      // Handle a 20-byte ACK frame (AA 55 90 EB … sum8) if it comes before the next telemetry header.
+      if (a >= 0 && (h < 0 || a < h)){
+        if (a > 0){ drop(a); continue; }
+        if (len < JK_ACK_SIZE) return;
+        if (sumCrc(buf, JK_ACK_SIZE - 1) === buf[JK_ACK_SIZE - 1]){
+          const ack = buf.slice(0, JK_ACK_SIZE);
+          drop(JK_ACK_SIZE);
+          try{ onAck?.(ack); }catch(ex){ console.warn('JK ack', ex); }
+        } else {
+          drop(4);
+        }
+        continue;
+      }
+      if (h > 0) drop(h);
+      if (len < JK_FRAME_SIZES[0]) return;
+      const next = jkIndexOfHeader(buf, 4, len);
       const sizes = JK_FRAME_SIZES.slice();
       if (next >= JK_FRAME_SIZES[0] && !sizes.includes(next)) sizes.push(next);
-      sizes.sort((a,b)=>a-b);
+      sizes.sort((x,y)=>x-y);
       let matched = 0;
       for (const size of sizes){
-        if (buf.length < size) break;
-        if (sumCrc(buf, size-1) === buf[size-1]){ matched = size; break; }
+        if (len < size) break;
+        if (sumCrc(buf, size - 1) === buf[size - 1]){ matched = size; break; }
       }
       if (matched){
         const frame = buf.slice(0, matched);
-        buf = buf.slice(matched);
+        drop(matched);
         try{ onFrame(frame); }catch(ex){ console.warn('JK parse', ex); }
         continue;
       }
-      // Corrupt / unknown-size frame: resync on the next header, or give up once too long.
-      if (next >= JK_FRAME_SIZES[0] || buf.length >= 512){ buf = buf.slice(next > 0 ? next : 4); continue; }
+      // Resync immediately if another frame header already landed (truncated frame), or once too long.
+      if (next > 0 || len >= 512){ drop(next > 0 ? next : 4); continue; }
       return;
     }
   };
@@ -67,10 +109,14 @@ const jk = {
   s32(d,i){ const v=jk.u32(d,i); return (v&0x80000000)? (v-0x100000000): v; },
 };
 
-export function parseJkFrame(d){
+export function parseJkFrame(d, layoutHint){
   const type=d[4];
   if (type===0x01) return parseJkSettings(d);
-  if (type===0x02) return parseJk02(d,0) || parseJk02(d,32) || parseJk04(d);
+  if (type===0x02){
+    if (layoutHint === 32) return parseJk02(d,32) || parseJk02(d,0) || parseJk04(d);
+    if (layoutHint === 4) return parseJk04(d) || parseJk02(d,0) || parseJk02(d,32);
+    return parseJk02(d,0) || parseJk02(d,32) || parseJk04(d);
+  }
   if (type===0x03) return parseJkDeviceInfo(d);
   if (type===0x05) return parseJkLogbook(d);
   return null;
@@ -141,12 +187,22 @@ export function parseJk02(d,off){
   if (Math.abs(totalV - sum) > Math.max(0.5, sum*0.1)) return null;
 
   const current = jk.s32(d,126+off) * 0.001;
-  const temp1 = jk.s16(d,130+off)*0.1, temp2 = jk.s16(d,132+off)*0.1;
-  const tmos = off ? jk.s16(d,112+off)*0.1 : jk.s16(d,134+off)*0.1;
+  let temp1 = jk.s16(d,130+off)*0.1, temp2 = jk.s16(d,132+off)*0.1;
+  let tmos = off ? jk.s16(d,112+off)*0.1 : jk.s16(d,134+off)*0.1;
+  // tempSensorAbsent (offset 182 / 214): bit 0 = MOS, bit 1 = T1, bit 2 = T2 (0 = field unused)
+  const sensorMask = d.length > 182+off ? d[182+off] : 0;
+  if (sensorMask){
+    if (!(sensorMask & 1)) tmos = NaN;
+    if (!(sensorMask & 2)) temp1 = NaN;
+    if (!(sensorMask & 4)) temp2 = NaN;
+  }
   const errPos = off ? 134+off : 136+off;
   const errMask = (d[errPos]<<8) | d[errPos+1];
+  const extMask = off && d.length > errPos+2 ? d[errPos+2] : 0;
   const soc = d[141+off];
+  const runtime = d.length >= 166+off ? jk.u32(d,162+off) : 0;
   return {
+    jkLayout: off,
     cells, totalV, current, temp1, temp2,
     tmos: (tmos > -40 && tmos < 150) ? tmos : NaN,
     balancing: d[140+off] !== 0x00,
@@ -154,24 +210,51 @@ export function parseJk02(d,off){
     capRem: jk.u32(d,142+off)*0.001,
     capFull: jk.u32(d,146+off)*0.001 || NaN,
     cycles: jk.u32(d,150+off),
+    uptime: runtime > 0 ? runtime : NaN,
+    errors: jkErrors(errMask, extMask),
+  };
+}
+
+/* Older JK_B1A24S / JK04 float32/f64 cell-info frame (300 bytes). */
+export function parseJk04(d){
+  const bytes = d instanceof Uint8Array ? d : Uint8Array.from(d);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cells=[];
+  for (let i=0;i<24;i++){ const pos=6+i*4; if (pos+4>bytes.length) break; cells.push(dv.getFloat32(pos,true)); }
+  const act = cells.filter(v=>isNum(v) && v>0);
+  if (!act.length || cells.some(v=>!isNum(v) || v<0 || v>5) || act.some(v=>v<0.5)) return null;
+  const sum = act.reduce((a,b)=>a+b,0);
+  if (bytes.length < 290) return { jkLayout: 4, cells, totalV: sum };
+  const rawV = dv.getFloat64(230, true);
+  const totalV = isNum(rawV) && rawV >= 1.5*act.length && rawV <= 5.0*act.length && Math.abs(rawV - sum) <= Math.max(0.5, sum*0.1) ? rawV : sum;
+  const rawI = dv.getFloat64(238, true);
+  const t1 = dv.getFloat32(246, true), t2 = dv.getFloat32(250, true), tm = dv.getFloat32(254, true);
+  const soc = bytes[261];
+  const errMask = (bytes[258]<<8) | bytes[259];
+  const runtime = jk.u32(bytes, 286);
+  return {
+    jkLayout: 4,
+    cells, totalV,
+    current: isNum(rawI) && Math.abs(rawI) < 2000 ? rawI : NaN,
+    temp1: tempC(t1), temp2: tempC(t2), tmos: tempC(tm),
+    balancing: bytes[220] !== 0x00,
+    soc: soc <= 100 ? soc : NaN,
+    capRem: jk.u32(bytes, 262) * 0.001,
+    capFull: jk.u32(bytes, 266) * 0.001 || NaN,
+    cycles: jk.u32(bytes, 270),
+    uptime: runtime > 0 ? runtime : NaN,
     errors: jkErrors(errMask),
   };
 }
 
-export function parseJk04(d){
-  const cells=[];
-  const dv = new DataView(new Uint8Array(d).buffer);
-  for (let i=0;i<24;i++){ const pos=6+i*4; if (pos+4>d.length) break; cells.push(dv.getFloat32(pos,true)); }
-  const act = cells.filter(v=>isNum(v) && v>0);
-  if (!act.length || cells.some(v=>!isNum(v) || v<0 || v>5) || act.some(v=>v<0.5)) return null;
-  return { cells, totalV: act.reduce((a,b)=>a+b,0) };
-}
-
-export function jkErrors(mask){
-  if (!(mask>0)) return 'OK';
+export function jkErrors(mask, extMask = 0){
+  if (!(mask > 0) && !(extMask > 0)) return 'OK';
   const names=['Charge Overtemp','Charge Undertemp','Coprocessor comm','Cell Undervoltage','Pack Undervoltage','Discharge Overcurrent','Discharge Short','Discharge Overtemp','Wire Resistance','MOSFET Overtemp','Cell Count Mismatch','Current Sensor Anomaly','Cell Overvoltage','Pack Overvoltage','Charge Overcurrent','Charge Short'];
   const list=[]; for(let i=0;i<names.length;i++) if(mask&(1<<i)) list.push(names[i]);
-  return list.join('; ');
+  // JK_BXAXS_XP extended sysAlarm byte (bits 16..23); bit 19 (0x08, "Modify PWD in time") is informational only
+  const extNames=['Charge MOS Abnormal','Discharge MOS Abnormal','GPS Disconnected',null,'Discharge On Failed','Battery Overtemp Alarm','Temp Sensor Abnormal','PL Module Abnormal'];
+  if (extMask > 0) for(let i=0;i<extNames.length;i++) if(extNames[i] && (extMask&(1<<i))) list.push(extNames[i]);
+  return list.length ? list.join('; ') : 'OK';
 }
 
 export function jbdChecksum(data,offset,len){ let sum=0; for(let i=0;i<len;i++) sum=(sum - (data[offset+i]&0xFF))&0xFFFF; return sum; }
