@@ -41,7 +41,7 @@ export function createLog({ getBatteries, getSelectedId }){
     device: $('#logDevice'), rows: $('#logRows'), more: $('#logMore'), fileBar: $('#logFileBar'), fileName: $('#logFileName'),
     enabled: $('#logEnabled'), enabledSub: $('#logEnabledSub'), interval: $('#logInterval'),
     raw: $('#rawEnabled'), rawSub: $('#rawSub'), rawDownload: $('#rawDownload'), error: $('#logError'),
-    input: $('#logFile'), unsupported: $('#logUnsupported'),
+    input: $('#logFile'), unsupported: $('#logUnsupported'), csv: $('#logCsv'), json: $('#logJson'),
   };
   const rangeBtns = [...document.querySelectorAll('#logRange button')];
   const metricBtns = [...document.querySelectorAll('#logMetric button')];
@@ -54,7 +54,8 @@ export function createLog({ getBatteries, getSelectedId }){
   const rawFrames = [];
   let rawEnabled = false;
 
-  const view = { active: false, mode: 'db', fileRecords: [], fileName: '', records: [], dev: null, shown: PAGE, loading: false, timer: null, gapMs: 60000 };
+  let selection = 0, fileRequest = 0, openingFile = false;
+  const view = { active: false, mode: 'db', fileRecords: [], fileName: '', records: [], dev: null, shown: PAGE, loading: false, pending: false, timer: null, gapMs: 60000 };
   const chart = createChart($('#logChart'), $('#logChartWrap'), null, () => view.points || [], { gapMs: () => view.gapMs });
 
   /* ---------- recording ---------- */
@@ -78,17 +79,45 @@ export function createLog({ getBatteries, getSelectedId }){
 
   /* ---------- loading ---------- */
   function rangeEnd(){ return view.mode === 'file' ? (view.fileRecords.at(-1)?.t ?? Date.now()) : Date.now(); }
+  function syncExports(){
+    el.csv.disabled = el.json.disabled = view.pending || openingFile;
+  }
+  function changeSelection({ clearError = true } = {}){
+    selection++;
+    view.pending = true;
+    view.records = [];
+    if (clearError) showError('');
+    renderView();
+    return reload();
+  }
   async function reload(){
+    const from = rangeEnd() - RANGES[rangeKey];
+    // File data is already in memory; it need not wait for an unrelated DB read.
+    if (view.mode === 'file'){
+      view.records = view.fileRecords.filter(r => r.t > from);
+      view.pending = false;
+      renderView();
+      return;
+    }
     if (view.loading) return;
+    const requested = selection;
     view.loading = true;
     try{
-      const from = rangeEnd() - RANGES[rangeKey];
-      if (view.mode === 'file') view.records = view.fileRecords.filter(r => r.t > from);
-      else if (supported){ await flush(); view.records = await getRecords(isFinite(from) ? from : -Infinity); }
-      else view.records = [];
-    }catch(err){ showError(errMsg(err)); view.records = []; }
-    finally{ view.loading = false; }
-    renderView();
+      let records = [];
+      if (supported){ await flush(); records = await getRecords(isFinite(from) ? from : -Infinity); }
+      if (requested === selection) view.records = records;
+    }catch(err){
+      if (requested === selection){ showError(errMsg(err)); view.records = []; }
+    }finally{
+      view.loading = false;
+      if (requested === selection){
+        view.pending = false;
+        renderView();
+      }else if (view.mode === 'db'){
+        // Coalesce repeated DB refreshes, but never drop a changed selection.
+        reload();
+      }
+    }
   }
   function showError(msg){ el.error.hidden = !msg; el.error.textContent = msg ? t('log.fileError', { msg }) : ''; }
 
@@ -107,15 +136,17 @@ export function createLog({ getBatteries, getSelectedId }){
   }
   function renderView(){
     const devices = devicesOf(view.records);
-    renderDevices(devices);
+    if (view.pending) el.device.hidden = true;
+    else renderDevices(devices);
     const rows = view.records.filter(r => r.dev === view.dev);
     const has = rows.length > 0;
     el.empty.hidden = has; el.body.hidden = !has;
-    el.emptyText.textContent = t(view.mode === 'file' || view.records.length ? 'log.emptyRange' : 'log.empty');
+    el.emptyText.textContent = t(view.pending ? 'log.loading' : view.mode === 'file' || view.records.length ? 'log.emptyRange' : 'log.empty');
     el.fileBar.hidden = view.mode !== 'file';
     el.fileName.textContent = t('log.file', { name: view.fileName });
     for (const b of rangeBtns) b.setAttribute('aria-pressed', String(b.dataset.range === rangeKey));
-    if (!has){ el.summary.textContent = ''; view.points = []; chart.draw(); return; }
+    syncExports();
+    if (!has){ el.summary.textContent = ''; el.rows.replaceChildren(); el.more.hidden = true; view.points = []; chart.draw(); return; }
 
     const first = rows[0].t, last = rows.at(-1).t, multiDay = last - first > 20 * 3600000 || new Date(first).toDateString() !== new Date(last).toDateString();
     el.summary.textContent = t('log.summary', { n: rows.length, from: shortTime(first, multiDay), to: shortTime(last, multiDay) });
@@ -159,7 +190,7 @@ export function createLog({ getBatteries, getSelectedId }){
   }
 
   /* ---------- events ---------- */
-  for (const b of rangeBtns) b.addEventListener('click', () => { rangeKey = b.dataset.range; storageSet(KEYS.range, rangeKey); view.shown = PAGE; reload(); });
+  for (const b of rangeBtns) b.addEventListener('click', () => { rangeKey = b.dataset.range; storageSet(KEYS.range, rangeKey); view.shown = PAGE; changeSelection(); });
   function setMetric(m){
     chart.setMetric(m);
     for (const b of metricBtns) b.setAttribute('aria-pressed', String(b.dataset.metric === chart.metric));
@@ -175,34 +206,47 @@ export function createLog({ getBatteries, getSelectedId }){
     const lines = rawFrames.map(f => `${localTime(f.t)}.${String(f.t % 1000).padStart(3, '0')}\t${f.name}\t${f.kind}\t${f.hex}`);
     download(`web-bms-frames-${fileStamp()}.txt`, lines.join('\n') + '\n', 'text/plain');
   });
-  $('#logCsv').addEventListener('click', () => download(`web-bms-log-${fileStamp()}.csv`, toCsv(view.records), 'text/csv'));
-  $('#logJson').addEventListener('click', () => download(`web-bms-log-${fileStamp()}.json`, toJson(view.records), 'application/json'));
+  el.csv.addEventListener('click', () => { if (!el.csv.disabled) download(`web-bms-log-${fileStamp()}.csv`, toCsv(view.records), 'text/csv'); });
+  el.json.addEventListener('click', () => { if (!el.json.disabled) download(`web-bms-log-${fileStamp()}.json`, toJson(view.records), 'application/json'); });
   $('#logOpen').addEventListener('click', () => el.input.click());
   el.input.addEventListener('change', async () => {
     const file = el.input.files?.[0];
     el.input.value = '';
     if (!file) return;
+    const request = ++fileRequest;
+    openingFile = true;
+    syncExports();
     try{
-      view.fileRecords = parseLogFile(await file.text());
+      const records = parseLogFile(await file.text());
+      if (request !== fileRequest) return;
+      openingFile = false;
+      view.fileRecords = records;
       view.fileName = file.name;
       view.mode = 'file';
       rangeKey = 'all';
       view.dev = null; view.shown = PAGE;
-      showError('');
-      await reload();
-    }catch(err){ showError(errMsg(err)); }
+      await changeSelection();
+    }catch(err){
+      if (request === fileRequest){
+        openingFile = false;
+        showError(errMsg(err));
+        syncExports();
+      }
+    }
   });
   $('#logCloseFile').addEventListener('click', () => {
+    fileRequest++;
+    openingFile = false;
     view.mode = 'db'; view.fileRecords = []; view.dev = null; view.shown = PAGE;
     rangeKey = RANGES[storageGet(KEYS.range, '6h')] ? storageGet(KEYS.range, '6h') : '6h';
-    reload();
+    changeSelection();
   });
   $('#logClear').addEventListener('click', async () => {
     if (!confirm(t('log.clearConfirm'))) return;
     queue.length = 0;
     try{ await clearRecords(); }catch(err){ showError(errMsg(err)); }
     for (const b of getBatteries()) b.lastLogTs = 0;
-    if (view.mode === 'db') reload();
+    if (view.mode === 'db') changeSelection({ clearError: false });
   });
 
   /* ---------- lifecycle ---------- */
