@@ -88,3 +88,28 @@ test('BMS settings from an update are kept with their time', () => {
   applyUpdate(s, { totalV: 13.2 }, 2000);
   assert.deepEqual(s.bmsSettings, { cellUvp: 2800 }, 'other updates do not clear it');
 });
+
+test('opposing live flows preserve signed watts but suppress an aggregate ETA at either net sign', () => {
+  const a = withState({ totalV:12, current:-10, capRem:10, capFull:20, soc:50, lastSummaryTs:1 });
+  for (const watts of [119, 120, 121]){
+    const b = withState({ totalV:50, current:watts/50, capRem:2, capFull:4, soc:50, lastSummaryTs:2 });
+    const agg = aggregateStates([a,b]);
+    close(powerW(agg), watts-120);
+    close(agg.energyRemWh, 220);
+    assert.deepEqual(estimateEta(agg), { mode:'mixed', hours:NaN });
+    assert.deepEqual(estimateEta(a), { mode:'discharge', hours:1 });
+    close(estimateEta(b).hours, 100/watts);
+  }
+});
+
+test('mixed mode is based on contributing packs outside the power deadband', () => {
+  const a = withState({ totalV:12, current:-10, capRem:10, capFull:20, lastSummaryTs:1 });
+  const b = withState({ totalV:12, current:5, capRem:10, capFull:20, lastSummaryTs:2 });
+  assert.equal(estimateEta(aggregateStates([a,b])).mode, 'mixed', 'same-voltage opposite flows');
+  assert.equal(estimateEta(aggregateStates([a,b], s=>s!==b)).mode, 'discharge', 'stale charging pack is not contributing');
+  for (const current of [0, 0.5/12, -0.5/12, -1, NaN]){
+    assert.equal(estimateEta(aggregateStates([a,withState({...b,current})])).mode, 'discharge');
+  }
+  assert.equal(estimateEta(aggregateStates([withState({...a,current:3}),b])).mode, 'charge');
+  assert.equal(estimateEta(aggregateStates([withState({...a,current:0}),withState({...b,current:0})])).mode, 'idle');
+});

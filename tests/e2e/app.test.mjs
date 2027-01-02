@@ -438,3 +438,49 @@ test('iPhone and iPad: points to a browser with Web Bluetooth', async () => {
     await done();
   }
 });
+
+for (const [locale, mixed, perBattery, discharge, oneHour] of [
+  ['en-US', 'Mixed flows', 'Per battery', 'Discharging', '1 h 0 m'],
+  ['ru-RU', 'Заряд и разряд', 'По батареям', 'Разряд', '1 ч 0 м'],
+  ['uk-UA', 'Заряд і розряд', 'Для кожної', 'Розряд', '1 год 0 хв'],
+]){
+  test(`mixed flows: signed net power and individual ETA (${locale})`, async () => {
+    const { page, done } = await openApp('?devices=jbd:Bat-A,jbd:Bat-B&manualSummary=1', { locale });
+    try {
+      await connectViaPicker(page);
+      await waitText(page, '#statusBar', 'Bat-A · JBD');
+      await connectViaPicker(page);
+      await waitText(page, '#statusBar', 'Bat-B · JBD');
+      const t0 = Date.now();
+      const emit = async (device, fields) => page.evaluate(({device,fields}) => window.__mock.devices[device].__summary(fields), {device,fields});
+      await page.clock.setFixedTime(new Date(t0));
+      await emit(0, {v:1200,i:-1000,rem:1000,full:2000,soc:50});
+      await emit(1, {v:5000,i:238,rem:200,full:400,soc:50});
+      await page.click('#batBar .bat-chip >> nth=0');
+      await waitText(page, '#flowText', mixed);
+      assert.equal(await text(page, '#etaVal'), perBattery);
+      assert.equal(await text(page, '#powerVal'), '−1.0');
+      for (const [i, net] of [[240,'0.0'],[242,'+1.0']]){
+        await emit(1,{v:5000,i,rem:200,full:400,soc:50});
+        await waitText(page,'#powerVal',net);
+        assert.equal(await text(page,'#flowText'),mixed);
+        assert.equal(await text(page,'#etaVal'),perBattery);
+      }
+      assert.equal(await page.getAttribute('#flowIcon','href'),'#i-mixed');
+      await page.click('#batBar .bat-chip >> nth=1');
+      await waitText(page,'#flowText',discharge);
+      assert.equal(await text(page,'#etaVal'),oneHour);
+      await page.click('#batBar .bat-chip >> nth=0');
+      await waitText(page,'#flowText',mixed);
+      // An old summary from the other pack must not keep the mixed-flow state.
+      await page.clock.setFixedTime(new Date(t0+11000));
+      await emit(0,{v:1200,i:-1000,rem:1000,full:2000,soc:50});
+      await waitText(page,'#flowText',discharge);
+      await emit(1,{v:5000,i:238,rem:200,full:400,soc:50});
+      await waitText(page,'#flowText',mixed);
+      await emit(1,{v:5000,i:-238,rem:200,full:400,soc:50});
+      await waitText(page,'#flowText',discharge);
+      assert.notEqual(await text(page,'#etaVal'),perBattery);
+    } finally { await done(); }
+  });
+}

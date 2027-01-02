@@ -499,7 +499,8 @@ function renderHeader(v){
 /* ================= HUD ================= */
 function renderHud(s){
   const v=s.totalV, i=s.current, w=powerW(s);
-  hud.power.textContent = isNum(w) ? Math.abs(w).toFixed(Math.abs(w)>=100?0:1) : '—';
+  hud.power.textContent = isNum(w) ? (s.mixedFlow ? (w > 0 ? '+' : w < 0 ? '−' : '') : '')
+    + Math.abs(w).toFixed(Math.abs(w)>=100?0:1) : '—';
   hud.volt.textContent  = num(v, 2);
   hud.amp.textContent   = num(i, 2);
   const full = estimateFullCapacityAh(s);
@@ -527,10 +528,11 @@ function renderHud(s){
   metricsCard.dataset.flow = flow;
   hud.ampTile.dataset.flow = flow;
   hud.flow.dataset.flow = flow;
-  hud.flowIcon.setAttribute('href', flow==='charge' ? '#i-bolt' : flow==='discharge' ? '#i-down' : '#i-pause');
+  hud.flowIcon.setAttribute('href', flow==='charge' ? '#i-bolt' : flow==='discharge' ? '#i-down' : flow==='mixed' ? '#i-mixed' : '#i-pause');
   hud.flowText.textContent = t('flow.' + flow);
   hud.etaLabel.textContent = t(eta.mode==='discharge' ? 'eta.discharge' : eta.mode==='charge' ? 'eta.charge' : 'eta.none');
-  hud.eta.textContent = eta.mode==='idle' ? t('eta.idle')
+  hud.eta.textContent = eta.mode==='mixed' ? t('eta.mixed')
+    : eta.mode==='idle' ? t('eta.idle')
     : eta.mode==='charge' && !isNum(eta.hours) ? t('eta.charging')
     : formatEtaHours(eta.hours);
 

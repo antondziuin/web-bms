@@ -91,7 +91,7 @@
     };
     dev.gatt = server;
     if (kind === 'jbd'){
-      dev.__summary = () => notify.emit(jbdHwInfo(liveHw(preset.hw, phase)));
+      dev.__summary = (override = {}) => notify.emit(jbdHwInfo({ ...liveHw(preset.hw, phase), ...override }));
       dev.__cells = () => notify.emit(jbdCells(preset.cells));
     }
     dev.__drop = () => server.disconnect(); // simulates losing the radio link

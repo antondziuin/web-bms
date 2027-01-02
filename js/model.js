@@ -84,9 +84,12 @@ export function estimateEta(s){
   return {mode:'charge', hours: Math.max(0, full - rem) / i};
 }
 
-/* Aggregate ETA in energy terms (Wh / W), valid for packs of any voltage. */
+/* Aggregate ETA in energy terms (Wh / W) for same-direction flows. */
 function estimateEtaEnergy(s){
   const p = s.power, rem = s.energyRemWh, full = s.energyFullWh;
+  // Net power can be near zero even as individual packs charge and discharge.
+  // A combined empty/full time is not meaningful in that case.
+  if (s.mixedFlow) return {mode:'mixed', hours:NaN};
   if (p < -CHG.IDLE_W) return {mode:'discharge', hours: isNum(rem) ? rem / (-p) : NaN};
   if (p <= CHG.IDLE_W) return {mode:'idle', hours:NaN};
   if (p <= CHG.MIN_CHG_W) return {mode:'charge', hours:NaN};
@@ -105,7 +108,7 @@ const sumFinite = (v) => { const f = v.filter(isNum); return f.length ? f.reduce
    isLive(state): packs whose current/power still count — a pack that lost its link keeps its
    last SOC and energy, but must not keep "charging" with its last current. Packs without data are ignored. */
 export function aggregateStates(states, isLive = () => true){
-  const agg = Object.assign(createState(), { power:NaN, energyRemWh:NaN, energyFullWh:NaN });
+  const agg = Object.assign(createState(), { power:NaN, energyRemWh:NaN, energyFullWh:NaN, mixedFlow:false });
   const packs = states.filter(s => s.lastSummaryTs);
   if (!packs.length) return agg;
   const flowing = packs.filter(isLive);
@@ -114,7 +117,9 @@ export function aggregateStates(states, isLive = () => true){
   const sameBus = volts.length < 2 || Math.max(...volts) <= Math.min(...volts) * SAME_BUS_RATIO;
   const fulls = packs.map(estimateFullCapacityAh);
 
-  agg.power = sumFinite(flowing.map(powerW));
+  const powers = flowing.map(powerW).filter(isNum);
+  agg.power = sumFinite(powers);
+  agg.mixedFlow = powers.some(w => w > CHG.IDLE_W) && powers.some(w => w < -CHG.IDLE_W);
   agg.energyRemWh = sumAll(packs.map(s => s.capRem * s.totalV));
   agg.energyFullWh = sumAll(packs.map((s, k) => fulls[k] * s.totalV));
   if (sameBus){
